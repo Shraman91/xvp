@@ -95,6 +95,68 @@ fn a_seek_shows_the_subtitles_of_the_new_place() {
 }
 
 #[test]
+fn separate_subtitle_playlists_keep_their_own_clocks() {
+    for transport in [false, true] {
+        let service = Service {
+            texts: true,
+            transport,
+            count: 60,
+            ..Service::default()
+        };
+        let mut world = playing(&service, 2.);
+        read(&mut world, 0, Time::ZERO);
+        let second = |choice| Event::SecondSubtitle {
+            choice,
+            delay: ms(500),
+        };
+        world.send(second(Some(1)));
+        for n in [45, 1, 33, 50, 5] {
+            let at = n * 2_000;
+            world.send(Event::Seek(ms(at + 700)));
+            world.until("playback", World::is_playing);
+            world.run(0.5);
+            let text = |offset| world.player.text_at(ms(at + offset));
+            assert_eq!(text(700), format!("Line {n}"));
+            assert_eq!(text(1_200), format!("Line {n}\nZeile {n}"));
+            assert_eq!(text(1_700), format!("Zeile {n}"));
+        }
+        world.send(second(None));
+        assert_eq!(world.player.text_at(ms(11_200)), "Line 5");
+    }
+}
+
+#[test]
+fn two_services_in_the_same_stream_follow_a_seek_together() {
+    for transport in [false, true] {
+        let service = Service {
+            captions: true,
+            transport,
+            count: 60,
+            ..Service::default()
+        };
+        let mut world = playing(&service, 2.);
+        read(&mut world, 0, Time::ZERO);
+        world.send(Event::SecondSubtitle {
+            choice: Some(1),
+            delay: Time::ZERO,
+        });
+        world.send(Event::Seek(ms(90_500)));
+        world.until("playback", World::is_playing);
+        world.run(0.1);
+        let at = service.clock(45) / 1000;
+        assert_eq!(
+            world.player.text_at(world.position()),
+            format!("{at:04}\nD{at:04}")
+        );
+        world.send(Event::SecondSubtitle {
+            choice: None,
+            delay: Time::ZERO,
+        });
+        assert_eq!(world.player.text_at(world.position()), format!("{at:04}"));
+    }
+}
+
+#[test]
 fn captions_in_the_picture_are_read() {
     // The old way and the digital one.
     for (transport, choice, letter) in [

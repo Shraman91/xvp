@@ -1,6 +1,95 @@
 import { expect, loadSubtitles, seek, test, toggle } from './browser.mjs'
 
-import { displaySet } from './test-bitmap.mjs'
+import { styledFixture } from './test-ass.mjs'
+import { bitmapFixture, displaySet } from './test-bitmap.mjs'
+
+test('a second ASS language keeps its attached font until the viewer opts out', async ({
+  page,
+}) => {
+  const { bytes } = styledFixture()
+  await page.goto('/')
+  await page.locator('#stats').click()
+  await page
+    .locator('#file')
+    .setInputFiles({ name: 'signs.mkv', mimeType: 'video/x-matroska', buffer: bytes })
+  await expect(page.locator('#name')).toHaveText('signs.mkv')
+  await expect(page.locator('#state')).toHaveText('paused')
+  const host = page.locator('xvp-player')
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.setStyle({ authored: true, embeddedFonts: true })
+    subtitles.load('WEBVTT\n\n00:00.000 --> 00:01.000\nOne\n\n00:01.000 --> 00:04.000\nTwo')
+    subtitles.selectSecond(subtitles.list[0].index)
+  })
+  const glyph = page.locator('[data-xvp-captions]').getByText('\uea60')
+  const embedded = () =>
+    host.evaluate(
+      ({ player }) =>
+        player.playback.activeCues.find((c) => c.text === '\uea60' && c.secondary)?.appearance
+          ?.embedded,
+    )
+  await expect.poll(embedded).toBe(true)
+  await expect(glyph).toHaveCSS('font-family', /XvpSubtitle/)
+  await seek(page, 2)
+  await expect(page.locator('[data-xvp-captions]').getByText('Two')).toBeVisible()
+  await expect(glyph).toHaveCSS('font-family', /XvpSubtitle/)
+  await host.evaluate(({ player }) => player.subtitles.setStyle({ authored: true }))
+  await expect.poll(embedded).toBe(false)
+  await expect(glyph).not.toHaveCSS('font-family', /XvpSubtitle/)
+  expect(
+    await page.evaluate(
+      () => [...document.fonts].filter((f) => f.family.includes('XvpSubtitle')).length,
+    ),
+  ).toBe(0)
+})
+
+test('two bitmap languages stack, seek and clear independently', async ({ page }) => {
+  await page.goto('/')
+  await page.locator('#stats').click()
+  await expect(page.locator('#state')).toHaveText('paused')
+  await page
+    .locator('#file')
+    .setInputFiles({ name: 'both.mkv', mimeType: 'video/x-matroska', buffer: bitmapFixture() })
+  await expect(page.locator('#name')).toHaveText('both.mkv')
+  const host = page.locator('xvp-player')
+  await expect.poll(() => host.evaluate(({ player }) => player?.subtitles.list.length)).toBe(3)
+  await seek(page, 1.3)
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.select(subtitles.list[0].index)
+    subtitles.selectSecond(subtitles.list[1].index)
+  })
+  const pictures = page.locator('[data-xvp-bitmap]')
+  const paired = async () => {
+    await expect(pictures).toHaveCount(2)
+    await expect
+      .poll(() =>
+        pictures.evaluateAll((images) => {
+          const [a, b] = images
+            .map((image) => image.getBoundingClientRect())
+            .sort((left, right) => left.top - right.top)
+          return a.height > 0 && a.height < b.height && a.bottom <= b.top
+        }),
+      )
+      .toBe(true)
+  }
+  await paired()
+  await host.evaluate(({ player: { subtitles } }) =>
+    subtitles.selectSecond(subtitles.list[2].index),
+  )
+  await paired()
+  await seek(page, 2.7)
+  await expect(pictures).toHaveCount(0)
+  await seek(page, 1.3)
+  await paired()
+  await host.evaluate(
+    ({ player: { subtitles } }, bytes) => subtitles.loadSecond(Uint8Array.from(bytes)),
+    [...displaySet(0, true)],
+  )
+  await paired()
+  await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(null))
+  await expect(pictures).toHaveCount(1)
+  await host.evaluate(({ player: { subtitles } }) => subtitles.select(null))
+  await expect(pictures).toHaveCount(0)
+})
 
 test('dropping a disc subtitle file keeps the current title', async ({ page }) => {
   await page.goto('/')
@@ -82,6 +171,88 @@ test('TTML follows relative timing through seeks and rejects unsafe replacements
   await expect(overlay).toBeEmpty()
   await page.keyboard.press('ArrowLeft')
   await expect(overlay).toHaveText('Next')
+})
+
+test('IMSC images follow the picture, delay and seeks without leaving empty text cues', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.locator('#stats').click()
+  await expect(page.locator('#state')).toHaveText('paused')
+  await page.locator('#text-track').selectOption('')
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+  const document =
+    '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:s="http://www.w3.org/ns/ttml#styling" s:extent="4px 4px">' +
+    '<head><layout><region xml:id="r" s:origin="1px 2px" s:extent="1px 1px"/></layout></head>' +
+    '<body><div region="r" begin="1s" end="3s"><image type="image/png" s:extent="1px 1px" src="data:image/png;base64,' +
+    png +
+    '"/></div></body></tt>'
+  expect(await loadSubtitles(page, document)).toBe('')
+  const host = page.locator('xvp-player')
+  const image = page.locator('[data-xvp-bitmap]')
+  await expect(image).toHaveCount(0)
+  await seek(page, 2)
+  await expect(image).toBeVisible()
+  expect(
+    await image.evaluate((canvas) => [
+      canvas.style.left,
+      canvas.style.top,
+      canvas.style.width,
+      canvas.style.height,
+      ...canvas.getContext('2d').getImageData(0, 0, 1, 1).data,
+    ]),
+  ).toEqual(['25%', '50%', '25%', '25%', 255, 0, 0, 255])
+  expect(await host.evaluate(({ player }) => player.playback.activeCues)).toEqual([])
+  await host.evaluate(({ player }) => player.subtitles.setDelay(3))
+  await expect(image).toHaveCount(0)
+  await seek(page, 5)
+  await expect(image).toBeVisible()
+  await seek(page, 7)
+  await expect(image).toHaveCount(0)
+  await seek(page, 5)
+  await expect(image).toBeVisible()
+  expect(await loadSubtitles(page, null)).toBe('')
+  await expect(image).toHaveCount(0)
+})
+
+test('two languages fit over the controls at large sizes and grow again after a resize', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.locator('#stats').click()
+  await expect(page.locator('#state')).toHaveText('paused')
+  const host = page.locator('xvp-player')
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.select(null)
+    subtitles.setStyle({ size: 30 })
+    subtitles.load('WEBVTT\n\n00:00.000 --> 00:20.000\nThey sleep, and\nthey dream')
+    subtitles.loadSecond('WEBVTT\n\n00:00.000 --> 00:20.000\nSie schlafen\nund träumen')
+  })
+  const overlay = page.locator('[data-xvp-captions]')
+  const lines = overlay.locator('span')
+  await expect(lines).toHaveCount(2)
+  for (const width of [320, 640, 320, 960]) {
+    await host.evaluate(
+      (element, w) =>
+        Object.assign(element.style, { width: w + 'px', height: (w * 9) / 16 + 'px' }),
+      width,
+    )
+    await expect
+      .poll(() =>
+        overlay.evaluate((box) => {
+          const [a, b] = [...box.querySelectorAll('span')].map((e) => e.getBoundingClientRect())
+          const area = box.getBoundingClientRect()
+          return (
+            b.top >= area.top &&
+            b.bottom <= a.top &&
+            a.bottom <= area.bottom - parseFloat(getComputedStyle(box).paddingBottom) + 0.5
+          )
+        }),
+      )
+      .toBe(true)
+    if (width > 320) await expect(lines.first()).toHaveCSS('font-size', '30px')
+  }
 })
 
 test('TTML and the embedded track settle together after paused seeks', async ({ page }) => {

@@ -18,6 +18,32 @@ export class SubtitleControls implements PlayerSubtitles {
     return this.captions.selected
   }
 
+  get hasStyles() {
+    return this.captions.hasStyles
+  }
+
+  get canLoadSecond() {
+    return this.captions.canLoadSecond
+  }
+
+  get availableSecond() {
+    return this.captions.availableSecond.map((track) => ({ ...track }))
+  }
+
+  get second() {
+    return this.captions.second
+  }
+
+  selectSecond(index: number | null) {
+    this.stage.assertOpen()
+    this.captions.selectSecond(index, this.position)
+  }
+
+  loadSecond(document: string | ArrayBuffer | Uint8Array, encoding?: string, language?: string) {
+    this.stage.assertOpen()
+    this.captions.loadSecond(this.document(document, encoding, language), language)
+  }
+
   preferred(languages: readonly string[], forced = false) {
     const { list } = this
     const sound = this.stage.active?.tracks.find(
@@ -49,16 +75,26 @@ export class SubtitleControls implements PlayerSubtitles {
     this.select(tracks[0]!.index)
   }
 
-  load(document: string | ArrayBuffer | Uint8Array | null, encoding?: string) {
+  load(document: string | ArrayBuffer | Uint8Array | null, encoding?: string, language?: string) {
     this.stage.assertOpen()
     if (!this.stage.active?.ready) throw new Error('Await open() before loading subtitles.')
-    if (document === null || typeof document === 'string') return this.captions.load(document)
+    if (document === null || typeof document === 'string')
+      return this.captions.load(document, language)
+    this.captions.load(this.document(document, encoding, language), language)
+  }
+
+  private document(
+    document: string | Uint8Array | ArrayBuffer,
+    encoding?: string,
+    language?: string,
+  ) {
+    if (typeof document === 'string') return document
     const bytes = document instanceof Uint8Array ? document : new Uint8Array(document)
     const disc =
       bytes[0] === 0x50 &&
       bytes[1] === 0x47 &&
       (bytes[10] === 0x16 || bytes.subarray(0, 10).includes(0))
-    this.captions.load(disc ? bytes : subtitleText(bytes, encoding))
+    return disc ? bytes : subtitleText(bytes, encoding, language)
   }
 
   setDelay(seconds: number) {

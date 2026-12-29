@@ -101,6 +101,30 @@ import Testing
   }
 
   @Test(arguments: [PlaybackRoute.engine, .reader])
+  func twoPictureFilesKeepTheirOwnDelay(route: PlaybackRoute) async throws {
+    let player = try await open("sup", on: route)
+    defer { player.close() }
+    let theater = try Theater(player)
+    defer { theater.close() }
+    try await player.seek(to: 1)
+    try await Task.sleep(for: .milliseconds(200))
+    let plain = try await picture(of: player, "before the files")
+    player.selectedSubtitleTrack = try await player.addSubtitles(sidecar, label: "One")
+    let first = try await picture(of: player, "with one sign") { distance($0, plain) > 20 }
+    let other = try await player.addSubtitles(sidecar, label: "Two")
+    try #require(player.availableSecondarySubtitles.contains(other))
+    player.secondarySubtitleTrack = other
+    let both = try await picture(of: player, "with both signs") { distance($0, first) > 20 }
+    #expect(distance(both, plain) > distance(first, plain))
+    player.secondarySubtitleDelay = 2
+    _ = try await picture(of: player, "before the second sign") { distance($0, first) == 0 }
+    player.secondarySubtitleDelay = 0
+    _ = try await picture(of: player, "both visible again") { distance($0, both) == 0 }
+    player.secondarySubtitleTrack = nil
+    _ = try await picture(of: player, "after removing the second sign") { distance($0, first) == 0 }
+  }
+
+  @Test(arguments: [PlaybackRoute.engine, .reader])
   func aPausedPictureHasTheLastDelayHoweverFastItChanges(route: PlaybackRoute) async throws {
     let player = try await open("sup", on: route)
     defer { player.close() }
@@ -142,6 +166,32 @@ import Testing
     _ = try await picture(of: player, "after resetting the delay") { distance($0, plain) > 20 }
     player.selectedSubtitleTrack = nil
     _ = try await picture(of: player, "after removing the sidecar") { distance($0, plain) == 0 }
+  }
+
+  @Test func anIMSCImageFollowsThePictureAndDelay() async throws {
+    let xml = """
+      <tt xmlns="http://www.w3.org/ns/ttml" xmlns:s="http://www.w3.org/ns/ttml#styling"
+        s:extent="4px 4px"><head><layout>
+        <region xml:id="r" s:origin="1px 2px" s:extent="1px 1px"/>
+        </layout></head><body><div region="r" begin="0.5s" end="2s">
+        <image type="image/png" s:extent="1px 1px"
+          src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="/>
+        </div></body></tt>
+      """
+    let player = try await open("sup", on: .engine)
+    defer { player.close() }
+    let track = try await player.addSubtitles(Data(xml.utf8), label: "IMSC")
+    #expect(track.codec == "ttml")
+    let theater = try Theater(player)
+    defer { theater.close() }
+    try await player.seek(to: 1)
+    try await Task.sleep(for: .milliseconds(200))
+    let plain = try await picture(of: player, "before the PNG")
+    player.selectedSubtitleTrack = track
+    _ = try await picture(of: player, "with the PNG") { distance($0, plain) > 20 }
+    #expect(player.searchableCues.isEmpty && player.cues.isEmpty)
+    player.subtitleDelay = 2
+    _ = try await picture(of: player, "before the delayed PNG") { distance($0, plain) == 0 }
   }
 
   @Test func theFilmGoesOnWhenTheyCome() async throws {

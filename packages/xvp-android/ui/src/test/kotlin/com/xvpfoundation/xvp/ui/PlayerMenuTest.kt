@@ -3,7 +3,9 @@ package com.xvpfoundation.xvp.ui
 import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
+import android.view.accessibility.AccessibilityManager
 import android.provider.Settings
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -22,6 +24,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import com.xvpfoundation.xvp.Ad
+import com.xvpfoundation.xvp.Cue
 import com.xvpfoundation.xvp.PlaybackQueue
 import com.xvpfoundation.xvp.PlayerState
 import com.xvpfoundation.xvp.Repeat
@@ -68,7 +71,8 @@ class PlayerMenuTest {
     fun itLeadsToAllThereIsToChoose() {
         stage.play(listOf(Films.house, Films.river), device = Device.Tablet)
         stage.button(R.string.xvp_settings).performClick()
-        for (page in MenuPage.entries - MenuPage.All) stage.words(page.title).assertIsDisplayed()
+        for (page in MenuPage.entries - MenuPage.All - MenuPage.Delay) stage.words(page.title).assertIsDisplayed()
+        stage.words(R.string.xvp_subtitle_delay).assertDoesNotExist()
         stage.words(R.string.xvp_automatic_now, "1080p").assertIsDisplayed() // what is chosen now
         stage.words(R.string.xvp_usual_speed).assertIsDisplayed()
     }
@@ -100,6 +104,128 @@ class PlayerMenuTest {
         rule.onNodeWithText("Arabic").assertIsSelected()
         choose("Off")
         assertNull(player.state.value.tracks.currentSubtitles)
+    }
+
+    @Test
+    fun adjustSubtitlesFromTheDelayChosenByTheApp() {
+        val player = stage.play(device = Device.Tablet).player
+        player.setSubtitleDelay(0.125.seconds)
+        stage.button(R.string.xvp_subtitles).performClick()
+        rule.onNodeWithText("Subtitle delay").assertDoesNotExist()
+        choose("Arabic")
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Subtitle delay")
+        rule.onNodeWithText("0.125 seconds later").assertIsSelected()
+        choose("1.5 seconds earlier")
+        assertEquals((-1.5).seconds, player.state.value.subtitleDelay)
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Subtitle delay")
+        choose("3 seconds later")
+        assertEquals(3.seconds, player.state.value.subtitleDelay)
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Subtitle delay")
+        choose("In sync")
+        assertEquals(0.seconds, player.state.value.subtitleDelay)
+    }
+
+    @Test
+    fun anotherLanguageLeavesTheFirstAlone() {
+        val player = stage.play().player
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose(texts().first { it.startsWith("English") })
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Second language · Arabic")
+        assertEquals("s1", player.state.value.tracks.currentSubtitles?.id)
+        assertEquals("s2", player.state.value.tracks.secondSubtitles?.id)
+    }
+
+    @Test
+    fun theSecondCaptionServiceCanBecomeTheFirst() {
+        val one = Track.Subtitles("CC1", language = "en", isCaptions = true)
+        val two = Track.Subtitles("SERVICE1", language = "fr", isCaptions = true)
+        val tracks = Tracks(subtitles = listOf(one, two))
+        val player = stage.play(item = SimulatedMedia(tracks = tracks), device = Device.Tablet).player
+        fun select(label: String) {
+            stage.button(R.string.xvp_subtitles).performClick()
+            choose(label)
+        }
+        select("English (CC)")
+        select("Second language · French (CC)")
+        assertEquals(two, player.state.value.tracks.secondSubtitles)
+        select("French (CC)")
+        assertEquals(two, player.state.value.tracks.currentSubtitles)
+        assertNull(player.state.value.tracks.secondSubtitles)
+        select("Second language · English (CC)")
+        assertEquals(one, player.state.value.tracks.secondSubtitles)
+        select("Second language · Off")
+        assertNull(player.state.value.tracks.secondSubtitles)
+        assertEquals(two, player.state.value.tracks.currentSubtitles)
+    }
+
+    @Test
+    fun tracksWithTheSameNameKeepTheirNumberInBothMenus() {
+        val one = Track.Subtitles("1", language = "en")
+        val two = Track.Subtitles("2", language = "en")
+        val tracks = Tracks(subtitles = listOf(one, two))
+        val player = stage.play(item = SimulatedMedia(tracks = tracks), device = Device.Tablet).player
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("English (2)")
+        stage.button(R.string.xvp_subtitles).performClick()
+        rule.onNodeWithText("English (2)").assertIsSelected()
+        choose("Second language · English (1)")
+        assertEquals(two, player.state.value.tracks.currentSubtitles)
+        assertEquals(one, player.state.value.tracks.secondSubtitles)
+    }
+
+    @Test
+    fun rollingCaptionsDoNotLeaveOldWordsOrRepeatAnIndentedLine() {
+        val manager = shadowOf(rule.activity.getSystemService(AccessibilityManager::class.java))
+        manager.setTouchExplorationEnabled(true)
+        val simulation = stage.play(device = Device.Tablet)
+        val spoken = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Read subtitles aloud")
+        fun show(text: String) {
+            simulation.showCues(listOf(Cue(text, 0.seconds, 3.seconds)))
+            stage.wait(1.seconds)
+        }
+        show("One\nTwo")
+        rule.onNodeWithText("One\nTwo").assert(spoken)
+        show("Two")
+        rule.onNodeWithText("One", substring = true).assertDoesNotExist()
+        rule.onAllNodes(spoken).assertCountEquals(0)
+        show("  Two\nThree")
+        rule.onNodeWithText("Three").assert(spoken)
+        manager.setTouchExplorationEnabled(false)
+        stage.wait(1.seconds)
+        rule.onNodeWithText("  Two\nThree").assert(!spoken)
+    }
+
+    @Test
+    fun talkBackCanReadNewLinesOfForcedSubtitles() {
+        val manager = shadowOf(rule.activity.getSystemService(AccessibilityManager::class.java))
+        manager.setTouchExplorationEnabled(true)
+        val forced = Track.Subtitles("1", language = "de", isForced = true)
+        val tracks = Tracks(subtitles = listOf(forced), currentSubtitles = forced)
+        val simulation = stage.play(item = SimulatedMedia(tracks = tracks))
+        val spoken = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+        val first = Cue("Hallo", 0.seconds, 3.seconds)
+        simulation.showCues(listOf(first))
+        stage.wait(1.seconds)
+        rule.onNodeWithText("Hallo").assert(!spoken)
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Read subtitles aloud")
+        rule.onNodeWithText("Hallo").assert(spoken)
+        val second = Cue("Guten Tag", 1.seconds, 3.seconds)
+        simulation.showCues(listOf(first, second, Cue("Good day", 1.seconds, 3.seconds, isSecond = true)))
+        stage.wait(1.seconds)
+        rule.onNodeWithText("Guten Tag").assert(spoken)
+        simulation.showCues(listOf(second))
+        stage.wait(1.seconds)
+        rule.onNodeWithText("Guten Tag").assert(spoken)
+        stage.button(R.string.xvp_subtitles).performClick()
+        choose("Stop reading subtitles")
+        rule.onNodeWithText("Guten Tag").assert(!spoken)
     }
 
     @Test
@@ -143,12 +269,15 @@ class PlayerMenuTest {
     @Test
     fun thereAreOnlyPagesWithAChoice() {
         fun pages(tracks: Tracks = Tracks(), isLive: Boolean = false) =
-            PlayerState(queue = PlaybackQueue(listOf(Films.house)), tracks = tracks, isLive = isLive).menuPages
-        assertEquals(emptyList(), PlayerState().menuPages)
+            PlayerState(queue = PlaybackQueue(listOf(Films.house)), tracks = tracks, isLive = isLive).menuPages()
+        assertEquals(emptyList(), PlayerState().menuPages())
         assertEquals(emptyList(), pages(isLive = true)) // nobody can hear faster than somebody speaks
         val simple = Tracks(video = Films.tracks.video.take(1), audio = Films.tracks.audio.take(1))
         assertEquals(listOf(MenuPage.Speed, MenuPage.Repeat), pages(simple))
-        assertEquals(MenuPage.entries - MenuPage.All - MenuPage.Chapters - MenuPage.Playlist, pages(Films.tracks))
+        assertEquals(
+            MenuPage.entries - MenuPage.All - MenuPage.Delay - MenuPage.Chapters - MenuPage.Playlist,
+            pages(Films.tracks),
+        )
     }
 
     @Test

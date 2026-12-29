@@ -2,9 +2,13 @@ package com.xvpfoundation.xvp.ui
 
 import android.content.Context
 import android.content.Intent
+import android.icu.text.MeasureFormat
+import android.icu.util.Measure
+import android.icu.util.MeasureUnit
 import android.provider.Settings
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.runtime.MutableState
 import com.xvpfoundation.xvp.Chapter
 import com.xvpfoundation.xvp.PlayerState
 import com.xvpfoundation.xvp.Repeat
@@ -12,12 +16,16 @@ import com.xvpfoundation.xvp.Track
 import com.xvpfoundation.xvp.XvpPlayer
 import java.text.NumberFormat
 import java.util.Locale
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.DurationUnit
 
 /** The pages of the menu. [All] leads to the others. */
 internal enum class MenuPage(@param:StringRes val title: Int, @param:DrawableRes val icon: Int) {
     All(R.string.xvp_settings, R.drawable.xvp_settings),
     Quality(R.string.xvp_quality, R.drawable.xvp_quality),
     Subtitles(R.string.xvp_subtitles, R.drawable.xvp_subtitles),
+    Delay(R.string.xvp_subtitle_delay, R.drawable.xvp_subtitles),
     Audio(R.string.xvp_audio, R.drawable.xvp_audio),
     Speed(R.string.xvp_speed, R.drawable.xvp_speed),
     Chapters(R.string.xvp_chapters, R.drawable.xvp_chapters),
@@ -39,11 +47,11 @@ internal class Choice(
 )
 
 /** The pages with something to choose. An ad has none, and neither has a film that cannot play. */
-internal val PlayerState.menuPages: List<MenuPage>
-    get() = buildList {
+internal fun PlayerState.menuPages(canSpeak: Boolean = false): List<MenuPage> =
+    buildList {
         if (ad != null || media == null || error?.canRetry == false) return@buildList
         if (tracks.video.size > 1) add(MenuPage.Quality)
-        if (tracks.subtitles.any { !it.isForced }) add(MenuPage.Subtitles)
+        if (tracks.subtitles.any { !it.isForced || canSpeak }) add(MenuPage.Subtitles)
         if (tracks.audio.size > 1) add(MenuPage.Audio)
         if (!isLive) add(MenuPage.Speed)
         if (chapters.isNotEmpty()) add(MenuPage.Chapters)
@@ -58,6 +66,7 @@ internal class MenuChoices(
     private val state: PlayerState,
     private val chapter: Chapter?,
     private val settings: List<PlayerSetting>,
+    private val spoken: MutableState<Boolean>? = null,
 ) {
     private val locale = context.resources.configuration.locales[0]
     private val tracks = state.tracks
@@ -67,6 +76,7 @@ internal class MenuChoices(
             MenuPage.All -> all()
             MenuPage.Quality -> qualities()
             MenuPage.Subtitles -> subtitles()
+            MenuPage.Delay -> delays()
             MenuPage.Audio -> audio()
             MenuPage.Speed -> speeds()
             MenuPage.Chapters -> chapters()
@@ -76,7 +86,7 @@ internal class MenuChoices(
 
     private fun all(): List<Choice> {
         val pages =
-            state.menuPages.map { page ->
+            state.menuPages(spoken != null).map { page ->
                 val chosen = of(page).find { it.isSelected == true }?.text // to see it without going there
                 Choice(context.getString(page.title), detail = chosen, icon = page.icon, page = page)
             }
@@ -97,9 +107,36 @@ internal class MenuChoices(
         val current = tracks.currentSubtitles?.takeIf { !it.isForced }
         val off = Choice(context.getString(R.string.xvp_off), current == null) { player.selectSubtitles(null) }
         val all = tracks.subtitles.filter { !it.isForced }
-        return listOf(off) +
-            all.map { Choice(name(it), it.id == current?.id) { player.selectSubtitles(it) } } +
-            listOfNotNull(look())
+        // Number names before leaving the first track out of the second list.
+        val labels = mutableMapOf<String, String>()
+        for ((title, same) in all.groupBy(::name)) {
+            same.forEachIndexed { at, track ->
+                labels[track.id] = if (same.size == 1) title else String.format(locale, "%s (%d)", title, at + 1)
+            }
+        }
+        fun title(track: Track.Subtitles) = labels[track.id] ?: name(track)
+        val second = if (current == null) emptyList() else player.availableSecondSubtitles()
+        return buildList {
+            if (all.isNotEmpty()) add(off)
+            all.forEach { track -> add(Choice(title(track), track.id == current?.id) { player.selectSubtitles(track) }) }
+            if (second.isNotEmpty()) {
+                val label = context.getString(R.string.xvp_second_language)
+                val chosen = tracks.secondSubtitles
+                add(Choice("$label · ${off.text}", chosen == null) { player.selectSecondSubtitles(null) })
+                second.forEach { track ->
+                    add(Choice("$label · ${title(track)}", track.id == chosen?.id) { player.selectSecondSubtitles(track) })
+                }
+            }
+            if (current != null) {
+                val page = MenuPage.Delay
+                add(Choice(context.getString(page.title), detail = delay(state.subtitleDelay), page = page))
+            }
+            spoken?.let {
+                val label = if (it.value) R.string.xvp_stop_reading_subtitles else R.string.xvp_read_subtitles
+                add(Choice(context.getString(label)) { it.value = !it.value })
+            }
+            look()?.let { add(it) }
+        }
     }
 
     /** How subtitles look is chosen once for all apps, in the settings of Android. Null if they have no such page. */
@@ -119,6 +156,19 @@ internal class MenuChoices(
             val text = if (it == 1f) context.getString(R.string.xvp_usual_speed) else it.asSpeed(context, locale)
             Choice(text, it == state.speed) { player.setSpeed(it) }
         }
+
+    private fun delays(): List<Choice> =
+        ((-6..6).map { (it * 500).milliseconds } + state.subtitleDelay).distinct().sorted().map {
+            Choice(delay(it), it == state.subtitleDelay) { player.setSubtitleDelay(it) }
+        }
+
+    private fun delay(offset: Duration): String {
+        if (offset == Duration.ZERO) return context.getString(R.string.xvp_in_sync)
+        val amount = Measure(offset.absoluteValue.toDouble(DurationUnit.SECONDS), MeasureUnit.SECOND)
+        val numbers = android.icu.text.NumberFormat.getInstance(locale).apply { maximumFractionDigits = 9 }
+        val text = MeasureFormat.getInstance(locale, MeasureFormat.FormatWidth.WIDE, numbers).format(amount)
+        return context.getString(if (offset.isNegative()) R.string.xvp_earlier else R.string.xvp_later, text)
+    }
 
     private fun chapters(): List<Choice> =
         state.chapters.map { Choice(it.title, it == chapter, it.start.asClock(locale)) { player.seekTo(it.start) } }

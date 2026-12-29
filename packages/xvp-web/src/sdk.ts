@@ -234,7 +234,7 @@ export interface TimedMetadata {
 
 /** One of the subtitle tracks of the open source. */
 export interface SubtitleTrack {
-  /** HLS closed-caption service, CC1–CC4 or SERVICE1–SERVICE63. */
+  /** Closed-caption service, CC1–CC4 or SERVICE1–SERVICE63. */
   readonly instreamId?: string
   /** What `subtitles.select()` takes, valid for this source only. Numbers in a file are those of its
    * streams, so they can have gaps. */
@@ -259,6 +259,8 @@ export interface CaptionRun {
   readonly start: number
   /** Offset after the last character. */
   readonly end: number
+  /** Authored RGBA text color, when present. */
+  readonly color?: string
   /** Whether this part is bold. */
   readonly bold: boolean
   /** Whether this part is italic. */
@@ -272,12 +274,28 @@ export interface CaptionRun {
 /** One subtitle text on screen. Places are fractions of the picture from 0 to 1, before the player
  * moves cues apart that would overlap. */
 export interface CaptionCue {
+  /** True for the second language of a film. */
+  readonly secondary?: boolean
   /** Canonical embedded or adaptive track language when declared. */
   readonly language?: string
   /** Applied ASS or SSA style. Font family is an untrusted label, size a fraction of picture height. */
   readonly appearance?: {
     readonly color: string
     readonly size: number
+    /** Overall opacity, including edges, during a fade. */
+    readonly opacity?: number
+    /** Horizontal and vertical scale about the line's anchor. One is full size. */
+    readonly scale?: readonly [number, number]
+    /** Counterclockwise degrees about the line's anchor. */
+    readonly rotation?: number
+    /** Karaoke ranges in UTF-16 offsets, with their fill from left to right. */
+    readonly syllables?: readonly {
+      readonly start: number
+      readonly end: number
+      readonly progress: number
+      readonly secondary: string
+      readonly outline: boolean
+    }[]
     /** Stroke radius as a fraction of picture height, with its RGBA color. */
     readonly outline?: { readonly radius: number; readonly color: string }
     /** Horizontal and vertical offset as a fraction of picture height, with its RGBA color. */
@@ -325,7 +343,7 @@ export interface CaptionCue {
 
 /** The look of text subtitles. A field that is left out takes its default. */
 export interface CaptionStyle {
-  /** Opt into static ASS or SSA styles and positions. Defaults to false. */
+  /** Opt into ASS or SSA styles and animation. Explicit positions apply regardless. Defaults to false. */
   authored?: boolean
   /** Allow attached fonts on a styled ASS or SSA file track. Defaults to false. */
   embeddedFonts?: boolean
@@ -333,10 +351,12 @@ export interface CaptionStyle {
   font?: string
   /** Pixels from 8 to 120, or any CSS length, such as `clamp(15px, 2.5cqw, 42px)`. */
   size?: number | string
-  /** CSS color of the text. Defaults to `white`. */
+  /** CSS color of the text. Overrides speaker colors. Defaults to white for uncolored text. */
   color?: string
   /** CSS color behind the text. Transparent for authored outlines, `rgba(0,0,0,.8)` otherwise. */
   background?: string
+  /** Draw a dark edge for contrast. Defaults to off. */
+  edge?: 'off' | 'shadow' | 'outline'
   /** Politely announce newly active text, including when visual captions are hidden. */
   announce?: boolean
   /** Hide the built-in overlay when rendering active cues yourself. */
@@ -1159,6 +1179,7 @@ export interface PlayerEvents {
   subtitleschange: {
     readonly tracks: readonly SubtitleTrack[]
     readonly selected: number | null
+    readonly second: number | null
   }
   /** The source played to its end. */
   ended: { readonly currentTime: number }
@@ -1180,6 +1201,22 @@ export interface PlayerSubtitles {
   readonly list: readonly SubtitleTrack[]
   /** Selected file track or adaptive text rendition. Null when switched off. */
   readonly selected: number | null
+  /** Whether a selected subtitle carries authored ASS or SSA styles. */
+  readonly hasStyles: boolean
+  /** Whether a second subtitle document can play with this selection. */
+  readonly canLoadSecond: boolean
+  /** Subtitle tracks that can play with the current subtitle. */
+  readonly availableSecond: readonly SubtitleTrack[]
+  /** Index of the second track, or null for a document or when off. */
+  readonly second: number | null
+  /** Select a track from availableSecond. Null clears any second language. */
+  selectSecond(index: number | null): void
+  /** Supply a second subtitle document. The same limits and encoding rules apply as for load(). */
+  loadSecond(
+    document: string | ArrayBuffer | Uint8Array,
+    encoding?: string,
+    language?: string,
+  ): void
   /** The track that suits a viewer of these languages best, such as `navigator.languages`.
    * With `forced`, it is one for everybody, such as the words of an alien, in the language of
    * the sound. Undefined if none suits. This selects nothing. */
@@ -1187,17 +1224,21 @@ export interface PlayerSubtitles {
   /** Select an embedded text or bitmap track, or a clear HLS/DASH rendition. Null
    * leaves only a loaded document. */
   select(index: number | null): void
-  /** Select a unique HLS INSTREAM-ID. Use `select(index)` for ambiguous groups. */
+  /** Select a unique caption service by its instreamId. Use `select(index)` for ambiguous groups. */
   selectService(instreamId: string | null): void
   /**
    * Supply Blu-ray picture subtitles (.sup) as bytes up to 32 MiB, or a text
-   * document of up to 2 MiB: SRT, WebVTT, ASS, SSA, text-only
-   * media-time TTML, MicroDVD, SubViewer, SAMI, Scenarist (SCC), MPL2, VPlayer,
+   * document of up to 2 MiB: SRT, WebVTT, ASS, SSA, media-time TTML with text
+   * or embedded PNG images, MicroDVD, SubViewer, SAMI, Scenarist (SCC), MPL2, VPlayer,
    * JacoSub, MPSub, AQTitle, RealText, SBV and similar. Null clears it. Text bytes
    * are decoded by their byte order mark, as UTF-8, or else in the code page
-   * of the browser language. Name an encoding to override that.
+   * of the supplied language or the browser language. Name an encoding to override that.
    */
-  load(document: string | ArrayBuffer | Uint8Array | null, encoding?: string): void
+  load(
+    document: string | ArrayBuffer | Uint8Array | null,
+    encoding?: string,
+    language?: string,
+  ): void
   /** Show subtitles later, or earlier with a negative number, by up to 600 seconds. A new source
    * starts at zero. Throws a `RangeError` beyond that. */
   setDelay(seconds: number): void

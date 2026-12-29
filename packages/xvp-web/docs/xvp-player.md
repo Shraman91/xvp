@@ -46,6 +46,10 @@ Inside it, `<source src type height>` gives several places or sizes, and `<track
 
 Subtitles and chapters that are inside a file or a stream need no element. Of those subtitles, only the ones that everybody should read are on from the start, such as the words of an alien. The key `C` leaves them on when it turns the others off. The menu can hide them, too, until the next title.
 
+Choose a subtitle, then **Second language** to read two at once. Pair text or image tracks, including two HLS or DASH renditions. The second language appears a little smaller above ordinary dialogue. The key `C` switches both together. When reading aloud is on, a screen reader reads only the first language.
+
+The subtitle menu offers size, text and background colors, background strength, font, shadow and outline. **Reset** restores the original look, including any speaker colors. For an ASS or SSA track, **Look of the file** starts on. Turn it off to stop animations and use your own lettering while keeping signs in place. The player does not load fonts attached to the video.
+
 ### When it loads
 
 With `preload="metadata"`, the default, the title opens as soon as the player comes near the window. Then it has a first picture and a duration. If there is a `poster`, or if the visitor saves data, it waits for the first press, and only the engine loads as soon as someone reaches for the player. `auto` opens the title in every case, and `none` in no case before the first press.
@@ -86,7 +90,7 @@ Someone who turns a phone sideways while a video plays gets the whole screen. An
 
 The keys work while the focus is inside the player. With `keys="page"` they work everywhere on the page, except in fields and in elements that use the same keys. `keys="none"` turns them off.
 
-The settings hold the quality, camera angle, speed, sound tracks, subtitles and their look, chapters, repeat, the picture and its colors, and statistics. Only what the title offers is there. With the attribute `remember`, the player keeps the volume and the look of subtitles in this browser for the next visit.
+The settings hold the quality, camera angle, speed, sound tracks, subtitles and their look, chapters, repeat, the picture and its colors, and statistics. Only what the title offers is there. With the attribute `remember`, the player keeps the volume, subtitle appearance and preferred subtitle language (or Off) in this browser for the next visit. A title without that language uses its usual defaults. Players inside frames store nothing.
 
 **Picture in Picture** is the floating window of the system, the same as for every other video. The button is there only if the browser can open that window for this title. Firefox can since version 153, but not on Android. An older one opens it only with a button of its own, which it shows on streams.
 

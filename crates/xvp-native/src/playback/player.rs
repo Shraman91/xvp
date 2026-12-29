@@ -35,6 +35,56 @@ use xvp_core::{
     time::Time,
 };
 
+/// Keep the parts of a bitmap subtitle together when both languages share a row.
+pub fn separate_pictures(first: &mut [Arc<Picture>], second: &mut [Arc<Picture>]) {
+    let (mut top, mut bottom) = (1.0_f64, 0.0_f64);
+    let mut overlap = false;
+    for picture in first.iter() {
+        let p = picture.place;
+        top = top.min(p.top);
+        bottom = bottom.max(p.top + p.height);
+        overlap |= second.iter().any(|other| {
+            let q = other.place;
+            p.left < q.left + q.width
+                && q.left < p.left + p.width
+                && p.top < q.top + q.height
+                && q.top < p.top + p.height
+        });
+    }
+    if !overlap {
+        return;
+    }
+    let y = second.iter().map(|p| p.place.top).fold(1., f64::min);
+    let end = second
+        .iter()
+        .map(|p| p.place.top + p.place.height)
+        .fold(0., f64::max);
+    let above = top - end - 0.01;
+    let below = bottom - y + 0.01;
+    let offset = if y + above >= 0. {
+        above
+    } else if end + below <= 1. {
+        below
+    } else {
+        // Two tall signs may need the whole picture. Keep the aspect ratio
+        // and the spacing between parts of each sign.
+        let scale = (0.99 / (bottom - top + end - y)).min(1.);
+        for (pictures, from, to) in [(first, top, 1. - scale * (bottom - top)), (second, y, 0.)] {
+            for picture in pictures {
+                let p = &mut Arc::make_mut(picture).place;
+                p.top = to + (p.top - from) * scale;
+                p.left = 0.5 + (p.left - 0.5) * scale;
+                p.width *= scale;
+                p.height *= scale;
+            }
+        }
+        return;
+    };
+    for picture in second {
+        Arc::make_mut(picture).place.top += offset;
+    }
+}
+
 /// How often to look at the clock while it runs.
 const LOOK: Duration = Duration::from_millis(250);
 /// The source hears of the position this often.
@@ -190,7 +240,7 @@ pub struct Player {
     orders: VecDeque<Order>,
     outputs: [Output; 2],
     choices: Choices,
-    cues: Cues,
+    cues: [Cues; 2],
     timeline: Option<Timeline>,
     /// What a player before this one knew about the connection.
     expected: Throughput,
@@ -314,7 +364,7 @@ impl Player {
             orders: VecDeque::new(),
             outputs: Lane::ALL.map(Output::new),
             choices: Choices::default(),
-            cues: Cues::default(),
+            cues: Default::default(),
             timeline: None,
             expected: Throughput::default(),
             reserve: Time::ZERO,
@@ -486,7 +536,7 @@ impl Player {
     /// Whether the viewer chose subtitles that are pictures. A platform that draws them into
     /// the film asks [`Self::drawing`] for each of its pictures.
     pub fn draws(&self) -> bool {
-        self.choices.draws()
+        self.choices.draws() || self.cues.iter().any(Cues::has_pictures)
     }
 
     /// The subtitles that belong on the picture of a moment, as far as they are here.
@@ -494,15 +544,27 @@ impl Player {
         if !self.draws() {
             return Vec::new();
         }
-        let cues = self.cues.list(at - self.choices.delay).into_iter();
-        cues.filter_map(|cue| cue.picture).collect()
+        let pictures = |slot: usize| {
+            self.cues[slot]
+                .list(at - self.choices.delay[slot])
+                .into_iter()
+                .filter_map(|cue| cue.picture)
+        };
+        let mut all: Vec<_> = pictures(0).collect();
+        let mut second: Vec<_> = pictures(1).collect();
+        separate_pictures(&mut all, &mut second);
+        all.extend(second);
+        all
     }
 
     /// Text for a picture that the system shows without a view for subtitles.
     pub fn text_at(&self, at: Time) -> String {
-        let cues = self.cues.list(at - self.choices.delay);
-        let text = cues.iter().filter(|cue| cue.picture.is_none());
-        text.map(|cue| cue.text.as_str())
+        self.cues
+            .iter()
+            .zip(self.choices.delay)
+            .flat_map(|(cues, delay)| cues.list(at - delay))
+            .filter(|cue| cue.picture.is_none())
+            .map(|cue| cue.text)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -717,8 +779,11 @@ impl Player {
         });
         let end = self.timeline.filter(|timeline| !timeline.live);
         let end = end.map(|timeline| timeline.end);
-        let delay = self.choices.delay;
-        let text = self.cues.next(position - delay).map(|at| at + delay);
+        let text = self
+            .cues
+            .iter()
+            .zip(self.choices.delay)
+            .filter_map(|(cues, delay)| cues.next(position - delay).map(|at| at + delay));
         let all = run_out.chain(end).chain(text).chain(self.next_break());
         all.filter(|at| *at > position).min()
     }
@@ -772,15 +837,15 @@ impl Player {
                     self.tell(Input::Select { lane, choice });
                 }
             }
-            Event::Subtitle { choice, delay } => {
-                let before = self.choices.text();
-                if self.choices.read(choice) {
-                    self.choices.delay = delay;
-                    if before != choice {
-                        self.cues.clear();
+            Event::Subtitle { choice, delay } | Event::SecondSubtitle { choice, delay } => {
+                let slot = usize::from(matches!(event, Event::SecondSubtitle { .. }));
+                if choice.is_some() && self.choices.text(1 - slot) == choice {
+                    if slot == 1 {
+                        return;
                     }
-                    self.tell(Input::Subtitle { choice, delay });
+                    self.choose_text(1, None, self.choices.delay[1]);
                 }
+                self.choose_text(slot, choice, delay);
             }
             Event::Preview(at) => {
                 if self.show.is_some() {
@@ -1075,7 +1140,7 @@ impl Player {
         (self.go, self.primed, self.begun) = (false, false, false);
         self.starved = None;
         self.timeline = None;
-        self.cues.clear();
+        self.cues.iter_mut().for_each(Cues::clear);
         self.limit = Some(self.now + self.session.open_timeout());
         self.prefer();
         self.tell(Input::Rate(self.rate));
@@ -1320,8 +1385,13 @@ impl Player {
             Act::Run => self.go = true,
             Act::Hold => self.go = false,
             Act::End(lane) => self.outputs[index(lane)].ended = true,
-            Act::Cues { from, until, cues } => {
-                self.cues.add(from..until, cues.unwrap_or_default());
+            Act::Cues {
+                second,
+                from,
+                until,
+                cues,
+            } => {
+                self.cues[usize::from(second)].add(from..until, cues.unwrap_or_default());
             }
             Act::Tell(news) => self.hear(news),
             Act::Is(kind) => {
@@ -1407,9 +1477,10 @@ impl Player {
                         self.tell(Input::Select { lane, choice });
                     }
                 }
-                if let choice @ Some(_) = self.choices.text() {
-                    let delay = self.choices.delay;
-                    self.tell(Input::Subtitle { choice, delay });
+                for slot in 0..2 {
+                    if let choice @ Some(_) = self.choices.text(slot) {
+                        self.choose_text(slot, choice, self.choices.delay[slot]);
+                    }
                 }
             }
             _ => (),
@@ -1609,10 +1680,31 @@ impl Player {
         }
         self.tell_status(self.current());
         self.settle_second();
-        if self.placed
-            && let Some(cues) = self.cues.show(self.position - self.choices.delay)
-        {
-            self.inform(News::Cues(cues));
+        if self.placed {
+            for (slot, delay) in self.choices.delay.into_iter().enumerate() {
+                if let Some(cues) = self.cues[slot].show(self.position - delay) {
+                    self.inform(if slot == 0 {
+                        News::Cues(cues)
+                    } else {
+                        News::SecondCues(cues)
+                    });
+                }
+            }
+        }
+    }
+
+    fn choose_text(&mut self, slot: usize, choice: Option<usize>, delay: Time) {
+        let before = self.choices.text(slot);
+        if self.choices.read(slot, choice) {
+            self.choices.delay[slot] = delay;
+            if before != choice {
+                self.cues[slot].clear();
+            }
+            self.tell(if slot == 0 {
+                Input::Subtitle { choice, delay }
+            } else {
+                Input::SecondSubtitle { choice, delay }
+            });
         }
     }
 

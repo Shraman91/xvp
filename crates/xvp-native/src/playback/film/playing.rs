@@ -14,8 +14,8 @@ use crate::playback::{
 };
 use std::{sync::Arc, time::Duration};
 use xvp_core::{
-    captions::pictures::Pictures,
-    engine::Error,
+    captions::{broadcast::FileCaptions, pictures::Pictures},
+    engine::{Error, Inside, Making, Subtitle},
     file::{File, Kind, Opening, Packing, Part, Step},
     history::History,
     memory::Memory,
@@ -89,7 +89,11 @@ pub struct Playing {
     lists: Lists,
     formats: Vec<Option<Arc<Format>>>,
     reels: [Option<Reel>; 2],
-    text: Option<Texts>,
+    text: [Option<Texts>; 2],
+    requested_text: Option<usize>,
+    missed_commands: bool,
+    scan: Option<Box<Reel>>,
+    carried: FileCaptions,
     look: Option<Look>,
     /// Where the viewer points while a picture is on its way. That one comes first, because
     /// somebody who moves on and on would never see any.
@@ -97,6 +101,8 @@ pub struct Playing {
     /// The key picture that the viewer sees for the timeline.
     seen: Option<Seen>,
     cover: Option<Part>,
+    /// Next attached font, or none unless the app asked for fonts.
+    font: Option<usize>,
     /// Whether outputs get copies of what the file has, because that is scattered there.
     copies: bool,
     /// How long the film is, as far as anybody knows, and what the application heard.
@@ -167,11 +173,16 @@ impl Playing {
             lists,
             formats: vec![None; count],
             reels: [None, None],
-            text: None,
+            text: [None, None],
+            requested_text: None,
+            missed_commands: false,
+            scan: None,
+            carried: FileCaptions::default(),
             look: None,
             next_look: None,
             seen: None,
             cover,
+            font: wishes.preferences.embedded_fonts.then_some(0),
             copies,
             length,
             told: length,
@@ -195,13 +206,15 @@ impl Playing {
         if let Some(picture) = picture {
             out.push(Act::Tell(News::Cover(Piece::all(picture))));
         }
-        playing.show_cover(reads, out);
+        playing.show_attachments(reads, out);
         playing.position = playing.clamp(wishes.start);
         for lane in Lane::ALL {
             let choice = playing.choice(lane, wishes);
             playing.open(lane, choice, playing.position, out);
         }
-        playing.read_texts(wishes, out);
+        for slot in 0..2 {
+            playing.select_text(slot, wishes, out);
+        }
         playing.seek(playing.position, &[], wishes, reads, out);
         playing
     }
@@ -250,8 +263,18 @@ impl Playing {
         Offer {
             pictures: qualities(&self.lists.lanes[0]),
             sounds: qualities(&self.lists.lanes[1]),
+            two_subtitles: true,
             subtitles: texts
                 .filter_map(|track| names::subtitle(&tracks[*track]))
+                .chain(self.carried.services().iter().map(|&service| Subtitle {
+                    label: service.instream_id(),
+                    language: String::new(),
+                    codec: service.codec(),
+                    forced: false,
+                    making: Making::default(),
+                    captions: true,
+                    inside: Some(Inside { group: 0, service }),
+                }))
                 .collect(),
             missing: qualities(&(0..tracks.len()).filter(is_missing).collect()),
         }
@@ -369,12 +392,24 @@ impl Playing {
         self.begun = false;
         let mut until = to;
         let mut lacking = Vec::new();
+        let mut restart_picture = false;
+        let selected = self.reads_captions(wishes);
+        let cold = selected && !self.carried.covers(to.as_seconds());
+        // A paint command stays in force until replaced or erased. Scan the
+        // missing interval, even if it spans many groups of pictures.
+        let resume =
+            Time::from_seconds(self.carried.resume_at(to.as_seconds())).unwrap_or_default();
         for lane in Lane::ALL {
             let Some(reel) = &mut self.reels[index(lane)] else {
                 continue;
             };
             let held = held.iter().filter(|held| held.lane == lane);
-            let covered = covered(reel, to, held);
+            let captions = (lane == Lane::Picture && cold).then_some(resume);
+            let covered = if captions.is_some() {
+                to
+            } else {
+                covered(reel, to, held)
+            };
             if covered == to {
                 lacking.push(lane);
             }
@@ -383,7 +418,15 @@ impl Playing {
             let last = reel.last().filter(|_| reel.is_done());
             let edge = last.unwrap_or(reel.edge());
             if covered == to || edge > covered + ROUNDING {
-                reel.restart(&self.file, covered, self.length);
+                restart_picture |= lane == Lane::Picture;
+                reel.restart(&self.file, covered, self.length, captions);
+                if lane == Lane::Picture {
+                    self.scan = None;
+                    self.missed_commands = !selected
+                        && to > Time::ZERO
+                        && (self.missed_commands || !self.carried.covers(to.as_seconds()));
+                    self.carried.revisit(captions.unwrap_or(to).as_seconds());
+                }
                 reel.media = out.number();
             } else {
                 // What it gave from after its edge belongs to what comes next.
@@ -391,6 +434,11 @@ impl Playing {
                 reel.show(to);
             }
             reel.told = false;
+        }
+        if restart_picture {
+            for slot in 0..2 {
+                self.show_carried(slot, wishes, out);
+            }
         }
         let from = History::default().since(to).max(Time::ZERO);
         let keep = (until > to).then_some((from, until));
@@ -400,17 +448,24 @@ impl Playing {
         for lane in lacking.into_iter().filter(|_| keep.is_some()) {
             out.push(Act::Replace { lane, from: to });
         }
-        if let Some(text) = &mut self.text {
-            text.seek(&self.file, to - wishes.delay, self.length);
+        for (text, delay) in self.text.iter_mut().zip(wishes.delay) {
+            if let Some(text) = text {
+                text.seek(&self.file, to - delay, self.length);
+            }
         }
         self.look_ahead(reads, wishes);
         self.cancel(reads, out);
     }
 
+    fn subtitle_reels(&self) -> impl Iterator<Item = &Reel> + Clone {
+        let reels = self.text.iter().flatten().map(|text| &text.reel);
+        reels.chain(self.scan.as_deref())
+    }
+
     /// Give up what is on its way and of no use any more.
     fn cancel(&self, reads: &mut Reads, out: &mut Outbox) {
         let reels = self.reels.iter().flatten();
-        let reels = reels.chain(self.text.iter().map(|text| &text.reel));
+        let reels = reels.chain(self.subtitle_reels());
         // What follows on the first missing byte without a gap is good to have. Everything
         // else would only take a share of the network.
         let place = |reel: &Reel| {
@@ -460,20 +515,42 @@ impl Playing {
         self.cancel(reads, out);
     }
 
+    fn reads_captions(&self, wishes: &Wishes) -> bool {
+        wishes.subtitle.iter().flatten().any(|&i| {
+            i.checked_sub(self.lists.texts.len())
+                .is_some_and(|n| n < self.carried.services().len())
+        })
+    }
+
     /// The viewer wants these subtitles, or none.
-    pub fn read_texts(&mut self, wishes: &Wishes, out: &mut Outbox) {
-        let choice = wishes.subtitle;
+    pub fn select_text(&mut self, slot: usize, wishes: &Wishes, out: &mut Outbox) {
+        let choice = wishes.subtitle[slot];
+        // If captions were off during the jump, wait for a selection before
+        // reading the missing commands. Both services share this scan.
+        if !self.reads_captions(wishes) {
+            if self.scan.take().is_some() {
+                self.missed_commands = true;
+                self.carried.seek();
+            }
+        } else if self.missed_commands
+            && let Some(video) = &self.reels[0]
+        {
+            self.scan = self.reel(video.track, Time::ZERO, out).map(Box::new);
+            self.missed_commands = false;
+            self.carried.seek();
+        }
+        self.show_carried(slot, wishes, out);
         let choice = choice.filter(|choice| *choice < self.lists.texts.len());
-        let from = (self.position - wishes.delay).max(Time::ZERO);
-        if self.text.as_ref().map(|text| text.choice) == choice {
+        let from = (self.position - wishes.delay[slot]).max(Time::ZERO);
+        if self.text[slot].as_ref().map(|text| text.choice) == choice {
             // Those that come later than before can be some that are over.
-            if let Some(text) = &mut self.text {
+            if let Some(text) = &mut self.text[slot] {
                 text.seek(&self.file, from, self.length);
             }
             return;
         }
         let from = texts::beginning(from);
-        self.text = choice.and_then(|choice| {
+        self.text[slot] = choice.and_then(|choice| {
             let track = self.lists.texts[choice];
             let reel = self.reel(track, from, out)?;
             let tracks = &self.file.about().tracks;
@@ -623,9 +700,8 @@ impl Playing {
         // Without a hurry, larger pieces are better.
         let hurry = !self.holds(CALM);
         let reels = self.reels.iter().flatten().filter(|_| hurry);
-        let text = self.text.iter().map(|text| &text.reel);
         let look = self.look.iter().map(|look| &look.reel);
-        let reels = reels.chain(text).chain(look);
+        let reels = reels.chain(self.subtitle_reels()).chain(look);
         reels.filter_map(Reel::waiting).collect()
     }
 
@@ -643,9 +719,12 @@ impl Playing {
         if let Some(size) = reads.size().filter(|size| *size < self.reach.size) {
             self.reach.size = size;
             let reels = self.reels.iter_mut().flatten();
-            let text = self.text.iter_mut().map(|text| &mut text.reel);
+            let text = self.text.iter_mut().flatten().map(|text| &mut text.reel);
             let look = self.look.iter_mut().map(|look| &mut look.reel);
-            let all = reels.chain(text).chain(look);
+            let all = reels
+                .chain(text)
+                .chain(self.scan.as_deref_mut())
+                .chain(look);
             all.for_each(|reel| reel.cut(size));
         }
         self.learn(reads, out);
@@ -735,6 +814,7 @@ impl Playing {
         let goal = self.goal(wishes);
         let mut loads = self.fullness();
         let mut packets: [Vec<Packet>; 2] = Default::default();
+        let mut caption_only = 0;
         self.busy = false;
         for round in 0..=ROUNDS {
             reads.look(&self.waiting());
@@ -750,9 +830,12 @@ impl Playing {
                 let Some((at, _)) = open.min_by_key(|(_, edge)| *edge) else {
                     break;
                 };
-                let reel = self.reels[at].as_mut();
-                let packet = reel.and_then(|reel| reel.take(reads, out));
-                if let Some(packet) = packet {
+                if let Some(reel) = self.reels[at].as_mut()
+                    && let Some(packet) = reel.take(reads, out)
+                {
+                    if reel.caption_only_until.is_some() {
+                        caption_only += 1;
+                    }
                     loads[at].bytes += packet.data.size as u64;
                     loads[at].packets += 1;
                     packets[at].push(packet);
@@ -769,6 +852,10 @@ impl Playing {
             }
             self.busy = round == ROUNDS;
         }
+        if self.scan.is_none() {
+            self.captions(&packets[0], wishes, out);
+        }
+        packets[0].drain(..caption_only);
         for (lane, packets) in Lane::ALL.into_iter().zip(packets) {
             let Some(reel) = &mut self.reels[index(lane)] else {
                 continue;
@@ -785,6 +872,64 @@ impl Playing {
                 out.push(Act::End(lane));
             }
         }
+    }
+
+    // A new menu entry needs an actual line of text, not just the presence of SEI.
+    pub(super) fn captions(&mut self, pictures: &[Packet], wishes: &Wishes, out: &mut Outbox) {
+        let known = self.carried.services().len();
+        let mut reset = false;
+        for packet in pictures {
+            if packet.fresh {
+                self.carried.seek();
+                reset = true;
+            }
+            let track = &packet.format.track;
+            if matches!(track.codec, "h264" | "hevc" | "mpeg2video")
+                && let Some(data) = packet.data.bytes()
+            {
+                self.carried.push(
+                    track.codec,
+                    &track.config,
+                    data,
+                    packet.present.as_seconds(),
+                );
+            }
+        }
+        let done = self.scan.is_none() && self.reels[0].as_ref().is_some_and(Reel::is_done);
+        let until = if done {
+            f64::INFINITY
+        } else if let Some(last) = pictures.last() {
+            last.decode.as_seconds()
+        } else {
+            return;
+        };
+        if self.carried.advance(until) || reset {
+            if self.carried.services().len() != known {
+                out.push(Act::Tell(News::Offer(self.offer())));
+            }
+            for slot in 0..2 {
+                self.show_carried(slot, wishes, out);
+            }
+        }
+    }
+
+    fn show_carried(&self, slot: usize, wishes: &Wishes, out: &mut Outbox) {
+        if self.scan.is_some() {
+            return;
+        }
+        let Some(index) = wishes.subtitle[slot].and_then(|i| i.checked_sub(self.lists.texts.len()))
+        else {
+            return;
+        };
+        let Some(&service) = self.carried.services().get(index) else {
+            return;
+        };
+        out.push(Act::Cues {
+            second: slot == 1,
+            from: Time::ZERO,
+            until: Time::MAX,
+            cues: Some(self.carried.cues(service)),
+        });
     }
 
     /// Learn how long the film is from what there is of it.
@@ -889,7 +1034,7 @@ impl Playing {
             return if last { self.reach.size } else { end };
         }
         let reels = self.reels.iter().flatten();
-        let reels = reels.chain(self.text.iter().map(|text| &text.reel));
+        let reels = reels.chain(self.subtitle_reels());
         let missing = reels
             .clone()
             .flat_map(|reel| reel.missing(reads, from, goal));
@@ -1051,24 +1196,46 @@ impl Playing {
         }
     }
 
-    /// Up to where to read subtitles, and up to where to ask for them. Those that lie
+    /// Up to where to ask for subtitles. Those that lie
     /// between the pictures come with them, so there is no hurry.
-    fn text_goals(&self, wishes: &Wishes) -> (Time, Time) {
-        let goal = self.goal(wishes) - wishes.delay;
+    fn text_limit(&self, wishes: &Wishes, delay: Time) -> Time {
+        let goal = self.goal(wishes) - delay;
         let reels = self.reels.iter().flatten();
         let edge = reels.filter(|reel| !reel.is_done()).map(Reel::edge).min();
-        let soon = self.position - wishes.delay + MARGIN;
-        (
-            goal,
-            edge.map_or(goal, |edge| goal.min(soon.max(edge - MARGIN))),
-        )
+        let soon = self.position - delay + MARGIN;
+        edge.map_or(goal, |edge| goal.min(soon.max(edge - MARGIN)))
     }
 
     fn read_text(&mut self, wishes: &Wishes, reads: &mut Reads, out: &mut Outbox) {
-        let (goal, _) = self.text_goals(wishes);
-        if let Some(text) = &mut self.text {
-            let at = self.position - wishes.delay;
-            let cues = text.read(&self.file, reads, goal, at, out);
+        let goal = self.goal(wishes);
+        if let (Some(scan), Some(video)) = (&mut self.scan, &self.reels[0]) {
+            let last = video.last_offset();
+            let mut packets = Vec::new();
+            scan.look(&self.file, reads, Time::MAX);
+            while let Some(packet) = scan.take(reads, out) {
+                packets.push(packet);
+                if scan.last_offset() == last {
+                    break;
+                }
+            }
+            let caught = scan.is_done() || last.is_some() && scan.last_offset() == last;
+            self.busy |= !caught && (scan.busy || !packets.is_empty());
+            scan.release(Time::MAX);
+            if caught {
+                self.scan = None;
+            }
+            self.captions(&packets, wishes, out);
+            if caught {
+                for slot in 0..2 {
+                    self.show_carried(slot, wishes, out);
+                }
+            }
+        }
+        for (slot, text) in self.text.iter_mut().enumerate() {
+            let Some(text) = text else { continue };
+            let delay = wishes.delay[slot];
+            let at = self.position - delay;
+            let cues = text.read(&self.file, reads, goal - delay, at, slot == 1, out);
             self.busy |= text.reel.busy;
             cues.into_iter().for_each(|cues| out.push(cues));
         }
@@ -1077,19 +1244,26 @@ impl Playing {
     /// Ask for what the film plays without: subtitles, a picture for the timeline, the cover
     /// and what else the file says about itself.
     fn load_others(&mut self, wishes: &Wishes, reads: &mut Reads, now: Duration, out: &mut Outbox) {
-        let (goal, limit) = self.text_goals(wishes);
-        if reads.has_dropped(Reason::Text)
-            && let Some(text) = self.text.take()
+        let dropped = reads.has_dropped(Reason::Text);
+        if dropped && self.requested_text.is_none() && self.scan.take().is_some() {
+            self.missed_commands = true;
+            self.carried.seek();
+        }
+        if dropped
+            && let Some(slot) = self.requested_text
+            && let Some(text) = self.text[slot].take()
         {
+            let goal = self.goal(wishes) - wishes.delay[slot];
             let from = text.reel.end();
             out.push(Act::Cues {
+                second: slot == 1,
                 from,
                 until: goal.max(from),
                 cues: None,
             });
         }
         if reads.has_dropped(Reason::Preview) {
-            (self.cover, self.opening) = (None, None);
+            (self.cover, self.opening, self.font) = (None, None, None);
             if self.look.take().is_some() {
                 self.seen = None;
                 out.push(Act::Tell(News::Preview(None)));
@@ -1099,20 +1273,32 @@ impl Playing {
             }
         }
         let ready = self.holds(START);
-        if ready
-            && reads.count(Reason::Text) == 0
-            && let Some(text) = &self.text
-            && let Some(want) = text.reel.wants(reads, limit, self.reach)
-        {
+        let tracks = self
+            .text
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, text)| Some((Some(slot), &text.as_ref()?.reel)));
+        let scan = self.scan.as_deref().map(|reel| (None, reel));
+        for (slot, reel) in tracks.chain(scan) {
+            if !ready || reads.count(Reason::Text) != 0 {
+                break;
+            }
+            let limit = slot.map_or(Time::MAX, |slot| {
+                self.text_limit(wishes, wishes.delay[slot])
+            });
+            let Some(want) = reel.wants(reads, limit, self.reach) else {
+                continue;
+            };
             let end = if self.reach.walks {
                 want.at + DETOUR
             } else {
-                let missing = text.reel.missing(reads, want.at, limit);
+                let missing = reel.missing(reads, want.at, limit);
                 missing.fold(want.at, |end, (start, stop, _)| {
                     let near = start <= end + LEAST && stop - want.at <= MOST;
                     if near { end.max(stop) } else { end }
                 })
             };
+            self.requested_text = slot;
             reads.read(want.at, end, Reason::Text, now, out);
         }
         while let Some(look) = &mut self.look
@@ -1147,12 +1333,12 @@ impl Playing {
         }
         if let Some(look) = &mut self.look {
             look.read(reads, self.reach, self.nearby, now, out);
-        } else if let Some(cover) = self.cover {
-            let end = cover.offset + cover.size as u64;
-            if let State::Missing(at) = reads.state(cover.offset, end) {
+        } else if let Some(part) = self.attachment() {
+            let end = part.offset + part.size as u64;
+            if let State::Missing(at) = reads.state(part.offset, end) {
                 reads.read(at, end, Reason::Preview, now, out);
             } else {
-                self.show_cover(reads, out);
+                self.show_attachments(reads, out);
             }
         }
     }
@@ -1165,12 +1351,21 @@ impl Playing {
         }
     }
 
-    fn show_cover(&mut self, reads: &Reads, out: &mut Outbox) {
-        if let Some(cover) = self.cover
-            && let Some(piece) = reads.view(cover.offset, cover.size)
+    fn attachment(&self) -> Option<Part> {
+        self.cover
+            .or_else(|| self.file.about().fonts.get(self.font?).copied())
+    }
+
+    fn show_attachments(&mut self, reads: &Reads, out: &mut Outbox) {
+        while let Some(part) = self.attachment()
+            && let Some(piece) = reads.view(part.offset, part.size)
         {
-            self.cover = None;
-            out.push(Act::Tell(News::Cover(piece)));
+            if self.cover.take().is_some() {
+                out.push(Act::Tell(News::Cover(piece)));
+            } else if let Some(next) = &mut self.font {
+                *next += 1;
+                out.push(Act::Tell(News::Font(piece)));
+            }
         }
     }
 
@@ -1180,7 +1375,7 @@ impl Playing {
             return;
         }
         let reels = self.reels.iter().flatten();
-        let reels = reels.chain(self.text.iter().map(|text| &text.reel));
+        let reels = reels.chain(self.subtitle_reels());
         let stretch = |(from, end)| (from, if self.reach.walks { u64::MAX } else { end });
         let reels = reels.filter_map(Reel::stretch).map(stretch);
         let look = self.look.as_ref().and_then(Look::stretch);
@@ -1197,9 +1392,10 @@ impl Playing {
         let most = twice.map_or(AROUND, |twice| twice.min(AROUND));
         let around = rest.filter(|_| others && ahead <= most);
         let around = around.map(|from| (from, u64::MAX));
-        let cover = self.cover;
-        let cover = cover.map(|cover| (cover.offset, cover.offset + cover.size as u64));
-        let rests = around.into_iter().chain(cover).chain(self.lesson());
+        let part = self
+            .attachment()
+            .map(|part| (part.offset, part.offset + part.size as u64));
+        let rests = around.into_iter().chain(part).chain(self.lesson());
         let needs: Vec<_> = reels.chain(look).chain(rests).collect();
         reads.hold(&needs, rest);
     }

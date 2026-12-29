@@ -376,6 +376,67 @@ test('tracks bring subtitles, chapters and pictures, also later', async ({ page 
   expect(await state(page)).toBe('paused')
 })
 
+for (const [lang, subtitles, action] of [
+  ['en', 'Subtitles', 'Show the time left'],
+  ['ar', 'الترجمة', 'عرض الوقت المتبقي'],
+]) {
+  test('the names of captions and time explain the buttons in ' + lang, async ({ page }) => {
+    await place(
+      page,
+      '<xvp-player lang="' +
+        lang +
+        '" src="' +
+        host.url +
+        '/clip.mp4" preload="auto">' +
+        '<track kind="subtitles" srclang="en" label="English" src="' +
+        host.url +
+        '/en.vtt"/>' +
+        '</xvp-player>',
+    )
+    await expect.poll(() => state(page)).toBe('paused')
+    const cc = page.locator('#cc')
+    await expect(cc).toHaveAccessibleName(subtitles)
+    await expect(cc).not.toHaveAttribute('aria-haspopup')
+    await cc.click()
+    await expect(cc).toHaveAccessibleName(subtitles)
+    await expect(cc).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('#time')).toHaveAccessibleName(new RegExp('0:00.*0:04.*' + action))
+  })
+}
+
+test('remember keeps a language and off, independent of track order', async ({ page }) => {
+  await place(
+    page,
+    '<xvp-player remember src="' +
+      host.url +
+      '/clip.mp4" preload="auto">' +
+      '<track kind="subtitles" srclang="en" label="English" default src="' +
+      host.url +
+      '/en.vtt"/>' +
+      '<track kind="subtitles" srclang="fr" label="Français" src="' +
+      host.url +
+      '/fr.vtt"/>' +
+      '</xvp-player>',
+  )
+  const cue = page.locator('[data-xvp-captions]')
+  const cc = page.locator('#cc')
+  await expect(cue).toHaveText('Hello')
+  await cc.click()
+  await page.getByRole('menuitemradio', { name: 'Français' }).click()
+  await expect(cue).toHaveText('Bonjour')
+  await page.reload()
+  await expect(cue).toHaveText('Bonjour')
+  await expect(cc).toHaveAttribute('aria-haspopup', 'menu')
+  await ask(page, (player) => player.querySelector('[srclang=fr]').remove())
+  await expect(cue).toHaveText('Hello')
+  await cc.press('c')
+  await expect(cue).toBeEmpty()
+  await page.reload()
+  await expect.poll(() => state(page)).toBe('paused')
+  await expect(cue).toBeEmpty()
+  await expect(cc).toHaveAttribute('aria-pressed', 'false')
+})
+
 test('a list moves on by itself and leaves out what does not play', async ({ page }) => {
   await place(page, '<xvp-player></xvp-player>')
   await expect(page.locator('#play')).toBeHidden()
@@ -1044,6 +1105,254 @@ test('a song without a press waits for one', async ({ page }) => {
   await expect.poll(() => ask(page, (player) => player.currentTime)).toBeGreaterThan(0.3)
 })
 
+test('a keyboard can change and reset the subtitle look at 320 pixels', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await place(
+    page,
+    '<xvp-player remember style="width:320px" preload="auto" src="' +
+      host.url +
+      '/clip.mp4">' +
+      '<track kind="subtitles" srclang="en" label="English" src="' +
+      host.url +
+      '/en.vtt"/>' +
+      '</xvp-player>',
+  )
+  await expect.poll(() => state(page)).toBe('paused')
+  const menu = page.getByRole('menu')
+  const change = async (label, count, value) => {
+    await page.locator('#settings').press('Enter')
+    await menu.getByRole('menuitem', { name: /^Subtitles/ }).press('Enter')
+    await expect(menu.getByRole('menuitemcheckbox', { name: 'Look of the file' })).toHaveCount(0)
+    await menu.getByRole('menuitem', { name: label }).press('Enter')
+    if (count) {
+      await expect(menu.getByRole('menuitemradio')).toHaveCount(count)
+      await menu.getByRole('menuitemradio', { name: value }).press('Enter')
+    }
+  }
+  await change(/^Color/, 8, 'Cyan')
+  const overlay = page.locator('[data-xvp-captions]')
+  const preview = overlay.getByText('Subtitles')
+  await expect(preview).toBeVisible()
+  await expect(preview).toHaveCSS('color', 'rgb(0, 255, 255)')
+  await expect(preview).toHaveAttribute('aria-hidden', 'true')
+  await change(/^Background color/, 8, 'Blue')
+  await change(/^Background strength/, 4, 'Solid')
+  await change(/^Font/, 4, 'Monospaced')
+  await change(/^Edge/, 3, 'Outline')
+  await page.reload()
+  await expect.poll(() => state(page)).toBe('paused')
+  await page.locator('#play').press('c')
+  const cue = overlay.getByText('Hello')
+  await expect(cue).toHaveCSS('color', 'rgb(0, 255, 255)')
+  await expect(cue).toHaveCSS('background-color', 'rgb(0, 0, 255)')
+  await expect(cue).toHaveCSS('font-family', /monospace/)
+  await expect(cue).not.toHaveCSS('text-shadow', 'none')
+  await change(/^Reset/)
+  await expect(cue).toHaveCSS('color', 'rgb(255, 255, 255)')
+  await expect(cue).toHaveCSS('background-color', 'rgba(0, 0, 0, 0.8)')
+  await expect(cue).toHaveCSS('text-shadow', 'none')
+  await expect(cue).not.toHaveCSS('font-family', /monospace/)
+})
+
+test('ASS styles survive size and title changes until turned off', async ({ page }) => {
+  const script = readFileSync('testdata/Styled.ass', 'utf8')
+    .replace('\\an8', '\\an7\\bord2\\shad3\\3c&H0000FF&')
+    .replace('320,40', '20,40')
+  host.routes.set('/styled.ass', (_, res) => res.writeHead(200).end(script))
+  await place(
+    page,
+    '<xvp-player preload="auto" src="' +
+      host.url +
+      '/clip.mp4">' +
+      '<track default kind="subtitles" srclang="en" src="' +
+      host.url +
+      '/styled.ass"/>' +
+      '</xvp-player>',
+  )
+  const line = page.locator('[data-xvp-captions]').getByText('Yellow')
+  const authored = async () => {
+    await expect(line).toHaveCSS('color', 'rgb(255, 255, 0)')
+    await expect(line).toHaveCSS('-webkit-text-stroke-color', 'rgb(255, 0, 0)')
+    await expect(line).not.toHaveCSS('text-shadow', 'none')
+    await expect.poll(async () => (await line.boundingBox()).x).toBeCloseTo(20, 0)
+    await expect.poll(async () => (await line.boundingBox()).y).toBeCloseTo(40, 0)
+  }
+  await authored()
+  await settings(page, /^Subtitles/)
+  const menu = page.getByRole('menu')
+  const look = menu.getByRole('menuitemcheckbox', { name: 'Look of the file' })
+  await expect(look).toBeChecked()
+  await menu.getByRole('menuitem', { name: 'Size + 100%' }).click()
+  await authored()
+  await page.keyboard.press('Escape')
+  await ask(page, (element, src) => (element.src = src), host.url + '/clip.mp4?next')
+  await expect.poll(() => state(page)).toBe('paused')
+  await authored()
+  await settings(page, /^Subtitles/)
+  await look.click()
+  await expect(look).not.toBeChecked()
+  await expect(line).toHaveCSS('color', 'rgb(255, 255, 255)')
+  await expect(line).toHaveCSS('-webkit-text-stroke-width', '0px')
+  // A sign keeps its position even when the viewer chooses the lettering.
+  await expect.poll(async () => (await line.boundingBox()).y).toBeCloseTo(40, 0)
+  const size = await line.evaluate((node) => parseFloat(getComputedStyle(node).fontSize))
+  expect(size).toBeCloseTo(640 * 0.0255 * 1.25, 1)
+})
+
+test('ASS animation follows the media clock, delay and rewind', async ({ page }) => {
+  const script = readFileSync('testdata/Styled.ass', 'utf8').replace(
+    '\\pos(320,40)}Yellow',
+    '\\move(100,40,500,40,0,2000)\\fad(1000,500)\\t(0,2000,\\fscx140\\frz20)\\kf100}Yel{\\ko50}low',
+  )
+  await place(page, '<xvp-player preload="auto" src="' + host.url + '/clip.mp4"></xvp-player>')
+  await expect.poll(() => state(page)).toBe('paused')
+  await ask(page, ({ player }, text) => player.subtitles.load(text), script)
+  const seek = (time) => ask(page, ({ player }, value) => player.seek(value), time)
+  const line = page.locator('[data-xvp-captions]').getByText('Yellow', { exact: true })
+  const halfway = async () => {
+    await expect(line).toHaveCSS('opacity', '0.5')
+    await expect(line.locator('span').first()).toHaveCSS('background-image', /gradient.*50%/)
+    await expect(line.locator('span').last()).toHaveCSS('-webkit-text-stroke-width', '0px')
+    const cue = await ask(page, ({ player }) =>
+      player.playback.activeCues.find((c) => c.text === 'Yellow'),
+    )
+    expect(cue.x).toBeCloseTo(200 / 640)
+    expect(cue.appearance.scale).toEqual([1.1, 1])
+    expect(cue.appearance.rotation).toBeCloseTo(5)
+    expect(await line.evaluate((node) => node.style.transform)).toContain('rotate(-5deg)')
+  }
+  await seek(0.5)
+  await halfway()
+  await seek(1.5)
+  await expect(line).toHaveCSS('opacity', '1')
+  await expect(line.locator('span').first()).toHaveCSS('background-image', 'none')
+  await ask(page, ({ player }) => player.subtitles.setDelay(1))
+  await halfway()
+  await ask(page, ({ player }) => player.subtitles.setDelay(0))
+  await seek(0.5)
+  await halfway()
+  await ask(page, ({ player }) => player.subtitles.setStyle({ authored: false }))
+  await expect(line).toHaveCSS('opacity', '1')
+  await expect(line).toHaveCSS('transform', 'none')
+  await expect(line.locator('span')).toHaveCount(0)
+})
+
+test('ASS inline colors preserve opacity and respect viewer choices', async ({ page }) => {
+  const script = readFileSync('testdata/Styled.ass', 'utf8').replace(
+    'Yellow',
+    '{\\1a&H80&}Yellow {\\1c&H0000FF&}red',
+  )
+  await place(page, '<xvp-player preload="auto" src="' + host.url + '/clip.mp4"></xvp-player>')
+  await expect.poll(() => state(page)).toBe('paused')
+  await ask(page, ({ player }, text) => player.subtitles.load(text), script)
+  const overlay = page.locator('[data-xvp-captions]')
+  const yellow = overlay.getByText('Yellow')
+  const red = overlay.getByText('red', { exact: true })
+  await expect(yellow).toHaveCSS('color', 'rgba(255, 255, 0, 0.498)')
+  await expect(red).toHaveCSS('color', 'rgba(255, 0, 0, 0.498)')
+  await ask(page, ({ player }) => player.subtitles.setStyle({ color: 'lime', authored: true }))
+  await expect(yellow).toHaveCSS('color', 'rgb(0, 255, 0)')
+  await expect(red).toHaveCSS('color', 'rgb(0, 255, 0)')
+  await ask(page, ({ player }) => player.subtitles.setStyle({ authored: false }))
+  await expect(overlay.getByText('Yellow red')).toHaveCSS('color', 'rgb(255, 255, 255)')
+  await expect(red).toHaveCount(0)
+})
+
+test('speaker colors survive nested styles until the viewer sets a color', async ({ page }) => {
+  await place(page, '<xvp-player preload="auto" src="' + host.url + '/clip.mp4"></xvp-player>')
+  await expect.poll(() => state(page)).toBe('paused')
+  await ask(page, ({ player }) =>
+    player.subtitles.load('WEBVTT\n\n00:00.000 --> 00:04.000\n🎵 <c.cyan><i>One</i> Two</c> Three'),
+  )
+  const line = page.locator('[data-xvp-captions] span').first()
+  await expect(line).toHaveText('🎵 One Two Three')
+  await expect(line.locator('i')).toHaveCSS('color', 'rgb(0, 255, 255)')
+  await expect(line).toHaveCSS('color', 'rgb(255, 255, 255)')
+  await ask(page, ({ player }) => player.subtitles.setStyle({ color: 'red' }))
+  await expect(line.locator('i')).toHaveCSS('color', 'rgb(255, 0, 0)')
+  await ask(page, ({ player }) => player.subtitles.setStyle({}))
+  await expect(line.locator('i')).toHaveCSS('color', 'rgb(0, 255, 255)')
+})
+
+test('a stream and a file share two lines each in either order', async ({ page }) => {
+  serveStream()
+  const german = 'Sie schlafen\nund träumen'
+  const english = 'They sleep, and\nthey dream'
+  host.routes.set('/de.vtt', (_, res) =>
+    res
+      .writeHead(200, { 'Content-Type': 'text/vtt' })
+      .end('WEBVTT\n\n00:04.000 --> 00:07.000\n' + german),
+  )
+  await place(
+    page,
+    '<xvp-player preload="auto" start="5" src="' +
+      host.url +
+      '/master.m3u8">' +
+      '<track kind="subtitles" srclang="de" label="Deutsch" src="' +
+      host.url +
+      '/de.vtt"/>' +
+      '</xvp-player>',
+  )
+  await expect.poll(() => state(page)).toBe('paused')
+  const cc = page.locator('#cc')
+  const pick = async (name, second = false) => {
+    await cc.click()
+    if (second) {
+      await page.getByRole('menuitem', { name: /^Second language/ }).click()
+      await expect(page.getByRole('menuitemradio')).toHaveCount(2)
+    }
+    await page.getByRole('menuitemradio', { name, exact: true }).click()
+    await page.keyboard.press('Escape')
+  }
+  const cues = () =>
+    ask(page, ({ player }) =>
+      player.playback.activeCues.map((cue) => [cue.text, Boolean(cue.secondary)]),
+    )
+  await pick('English')
+  await expect.poll(cues).toEqual([[english, false]])
+  await pick('Deutsch', true)
+  const both = [
+    [english, false],
+    [german, true],
+  ]
+  await expect.poll(cues).toEqual(both)
+  const overlay = page.locator('[data-xvp-captions]')
+  const lines = await overlay.locator('span').evaluateAll((spans) =>
+    spans.map((span) => ({
+      ...span.getBoundingClientRect().toJSON(),
+      size: parseFloat(getComputedStyle(span).fontSize),
+    })),
+  )
+  expect(lines[1].bottom).toBeLessThanOrEqual(lines[0].top)
+  expect(lines[1].size).toBeLessThan(lines[0].size)
+  await cc.click()
+  await page.getByRole('menuitemcheckbox', { name: 'Read by screen readers' }).click()
+  await page.keyboard.press('Escape')
+  const speech = overlay.locator('[data-xvp-announcements]')
+  await expect(speech).toHaveText(english)
+  await cc.press('Control+c')
+  await expect.poll(cues).toEqual(both)
+  await cc.press('c')
+  await expect.poll(cues).toEqual([])
+  await cc.press('c')
+  await expect.poll(cues).toEqual(both)
+  await pick('Deutsch')
+  await expect.poll(cues).toEqual([[german, false]])
+  await pick('English', true)
+  await expect.poll(cues).toEqual([
+    [german, false],
+    [english, true],
+  ])
+  await expect(speech).toHaveText(german)
+  await cc.press('c')
+  await expect.poll(cues).toEqual([])
+  await cc.press('c')
+  await expect.poll(cues).toEqual([
+    [german, false],
+    [english, true],
+  ])
+})
+
 test('the words of an alien are on from the start, and others once the viewer wants them', async ({
   page,
 }) => {
@@ -1100,6 +1409,32 @@ test('the words of an alien are on from the start, and others once the viewer wa
   expect(await preferred(['de'])).toBe(undefined)
   // Those of the sound, whatever the viewer reads.
   expect(await preferred(['fr'], true)).toBe('Aliens')
+
+  // The forced track can also be the primary language of a pair.
+  await ask(
+    page,
+    (player, src) => {
+      const track = document.createElement('track')
+      track.src = src
+      track.label = 'English file'
+      track.srclang = 'en'
+      player.append(track)
+    },
+    host.url + '/en.vtt',
+  )
+  await cc.click()
+  await menu.getByRole('menuitem', { name: /^Second language/ }).click()
+  await menu.getByRole('menuitemradio', { name: 'English file' }).click()
+  await page.keyboard.press('Escape')
+  const line = page.locator('[data-xvp-captions]').getByText('Hello')
+  await expect(line).toBeVisible()
+  await expect(cc).toHaveAttribute('aria-pressed', 'true')
+  await cc.press('c')
+  await expect(line).toHaveCount(0)
+  await expect.poll(shown).toBe('Aliens')
+  await cc.press('c')
+  await expect(line).toBeVisible()
+  await expect.poll(shown).toBe('Aliens')
 })
 
 test('the menus say which tracks a machine made and which are translated', async ({ page }) => {

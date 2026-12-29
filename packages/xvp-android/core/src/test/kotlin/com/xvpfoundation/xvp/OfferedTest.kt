@@ -134,10 +134,56 @@ class OfferedTest {
     }
 
     @Test
-    fun onlyFilesCanBeSecond() {
+    fun anEngineOfferingOnlyOneTrackStillAcceptsAnExternalFile() {
         val offered = offer(subtitles = all.subtitles)
         assertEquals(listOf(false, false, true), offered.subtitles.map { offered.canBeSecond(it) })
         assertFalse(offered.canBeSecond(Track.Subtitles("other")))
+    }
+
+    @Test
+    fun bothSlotsAcceptPicturesAndAdaptivePlaylistsButNeverOfferForcedTextAsASecondLanguage() {
+        val codecs = listOf("hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "webvtt", "wvtt", "ttml", "stpp")
+        val extra = codecs.map { all.subtitles.first().copy(codec = it) }
+        val offered = all.copy(twoSubtitles = true, subtitles = extra + all.subtitles).tracks()
+        assertEquals(codecs.size + 3, offered.subtitles.size)
+        assertEquals(List(codecs.size + 1) { true } + listOf(false, true), offered.subtitles.map(offered::canBeSecond))
+    }
+
+    @Test
+    fun aQuickTimeCaptionTrackCanBeTheSecondLanguageOfAFilm() {
+        val caption = Subtitle(null, "de", "eia_608", isForced = false, isCaptions = true, service = null)
+        val offered = all.copy(twoSubtitles = true, subtitles = listOf(caption)).tracks()
+        val track = offered.subtitles.single()
+        assertTrue(offered.canBeSecond(track))
+        assertTrue(track.isCaptions)
+        assertEquals("application/cea-608", track.mimeType)
+    }
+
+    @Test
+    fun captionsDiscoveredInTheVideoJoinTheMenuWithoutMovingALearnersChoice() {
+        val choices = Choices()
+        choices.offer(all.tracks())
+        choices.subtitles = choices.tracks().subtitles.first()
+        choices.second = choices.tracks().subtitles.last()
+        val captions =
+            listOf("cea608" to "CC1", "cea708" to "SERVICE1", "dvb_teletext" to "888").map { (codec, service) ->
+                Subtitle(service, "de", codec, isForced = false, isCaptions = true, service = service)
+            }
+        val more = all.copy(twoSubtitles = true, subtitles = all.subtitles.take(2) + captions + all.subtitles.last())
+        choices.offer(more.tracks())
+        val tracks = choices.tracks()
+        assertEquals(6, tracks.subtitles.size)
+        assertEquals(5, choices.showSubtitles().second)
+        assertEquals(tracks.subtitles.last(), tracks.secondSubtitles)
+        val new = tracks.subtitles.subList(2, 5)
+        assertTrue(new.all { it.isCaptions && choices.offered.canBeSecond(it) })
+        val stream = more.copy(twoSubtitles = false).tracks()
+        assertEquals(listOf(false, false, true, true, false, true), stream.subtitles.map(stream::canBeSecond))
+        val separate = offer(subtitles = captions.map { it.copy(service = null) })
+        assertTrue(separate.subtitles.none(separate::canBeSecond))
+        choices.second = new.last()
+        choices.offer(all.tracks())
+        assertNull(choices.tracks().secondSubtitles)
     }
 
     @Test

@@ -64,6 +64,7 @@ internal class Choices(before: Choices? = null) {
         picture = picture?.let(offered::same)
         sound = sound?.let(offered::same)
         text = text?.let(offered::same)
+        second = second?.let(offered::same)?.takeIf(offered::canBeSecond)
         audible = offered.audio
         unsupported = offered.unsupported
     }
@@ -80,6 +81,7 @@ internal class Choices(before: Choices? = null) {
     fun hear(news: News.SubtitlesOn) {
         text = offered.subtitles(news.choice)
         if (text?.id == subtitles?.id) isTextOnItsWay = false
+        if (currentSubtitles?.id == second?.id) second = null
     }
 
     /** Nobody can read a file, and Rust shows the next best in its place. */
@@ -99,7 +101,7 @@ internal class Choices(before: Choices? = null) {
     private val currentAudio: Track.Audio?
         get() = (audio?.takeIf { isAudioOnItsWay }?.let(offered::same) ?: sound).takeIf { it in audible }
 
-    private val currentSubtitles: Track.Subtitles?
+    val currentSubtitles: Track.Subtitles?
         get() =
             subtitles?.takeIf { isTextOnItsWay }?.let(offered::same)
                 ?: text?.takeIf { !hidesSubtitles || it.isForced }

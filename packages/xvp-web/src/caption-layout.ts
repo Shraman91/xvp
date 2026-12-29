@@ -3,39 +3,86 @@ import type { CaptionCue, CaptionRun } from './sdk'
 
 /** Only the renderer chooses element names. Cue text always becomes text nodes. */
 function content(box: HTMLElement, cue: CaptionCue) {
+  const runs = cue.runs ?? []
   let offset = 0
-  for (const run of cue.runs ?? []) {
-    if (run.start > offset) box.append(cue.text.slice(offset, run.start))
-    let node = box
-    for (const [enabled, tag] of [
-      [run.bold, 'b'],
-      [run.italic, 'i'],
-      [run.underline, 'u'],
-      [run.strike, 's'],
-    ] as const) {
-      if (enabled) node = node.appendChild(document.createElement(tag))
+  let i = 0
+  // ASS syllables and formatting runs can cross. Keep one gradient per
+  // syllable and split the nested formatting at its edges.
+  function write(parent: HTMLElement, end: number) {
+    while (offset < end) {
+      const run = runs[i]
+      if (!run || run.start > offset) {
+        const stop = Math.min(end, run?.start ?? end)
+        parent.append(cue.text.slice(offset, stop))
+        offset = stop
+        continue
+      }
+      let node = parent
+      if (run.color) {
+        node = parent.appendChild(document.createElement('span'))
+        node.style.color = `var(--caption-color, ${run.color})`
+      }
+      for (const [enabled, tag] of [
+        [run.bold, 'b'],
+        [run.italic, 'i'],
+        [run.underline, 'u'],
+        [run.strike, 's'],
+      ] as const) {
+        if (enabled) node = node.appendChild(document.createElement(tag))
+      }
+      const stop = Math.min(end, run.end)
+      node.append(cue.text.slice(offset, stop))
+      offset = stop
+      if (stop === run.end) i++
     }
-    node.append(cue.text.slice(run.start, run.end))
-    offset = run.end
   }
-  if (offset < cue.text.length) box.append(cue.text.slice(offset))
+  for (const part of cue.appearance?.syllables ?? []) {
+    write(box, part.start)
+    const span = box.appendChild(document.createElement('span'))
+    if (!part.outline) span.style.webkitTextStrokeWidth = '0'
+    if (part.progress < 1) {
+      const secondary = 'var(--caption-color, ' + part.secondary + ')'
+      if (!part.progress) span.style.webkitTextFillColor = secondary
+      else {
+        const edge = part.progress * 100 + '%'
+        span.style.backgroundImage =
+          'linear-gradient(to right, currentColor ' + edge + ', ' + secondary + ' ' + edge + ')'
+        span.style.backgroundClip = 'text'
+        span.style.webkitTextFillColor = 'transparent'
+      }
+    }
+    write(span, part.end)
+  }
+  write(box, cue.text.length)
 }
 
-export function decorations(data?: Uint16Array): CaptionRun[] | undefined {
+export function decorations(
+  data?: Uint16Array,
+  colors?: Uint32Array,
+  base?: number,
+  original = base,
+): CaptionRun[] | undefined {
   if (!data) return
   const runs: CaptionRun[] = []
   for (let i = 0; i < data.length; i += 3) {
     const flags = data[i + 2]!
+    let color = colors?.[i / 3]
+    // ASS also applies a leading primary override to the whole line.
+    // Inherit that color and its alpha instead of painting it twice.
+    if (color && base !== undefined && original !== undefined)
+      color = color >>> 8 === original >>> 8 ? undefined : ((color & ~255) | (base & 255)) >>> 0
+    if (!color && !flags) continue
     runs.push({
       start: data[i]!,
       end: data[i + 1]!,
+      ...(color && { color: '#' + color.toString(16).padStart(8, '0') }),
       bold: !!(flags & 1),
       italic: !!(flags & 2),
       underline: !!(flags & 4),
       strike: !!(flags & 8),
     })
   }
-  return runs
+  return runs.length ? runs : undefined
 }
 
 type Group = { element: HTMLElement; cue: CaptionCue }
@@ -101,7 +148,7 @@ function layout(
 export function renderCues(
   overlay: HTMLElement,
   cues: CaptionCue[],
-  fonts?: Map<CaptionCue, string>,
+  fonts: WeakMap<CaptionCue, string>,
   announcements?: HTMLElement,
 ) {
   const fragment = document.createDocumentFragment()
@@ -117,7 +164,13 @@ export function renderCues(
     const style = cue.appearance
     if (style) {
       box.style.fontSize = 'clamp(8px, ' + style.size * 100 + 'cqh, 120px)'
-      box.style.color = style.color
+      box.style.color = 'var(--caption-color, ' + style.color + ')'
+      if (style.opacity !== undefined) box.style.opacity = String(style.opacity)
+      if (style.scale) {
+        box.style.transformOrigin = cue.anchorX! * 100 + '% ' + cue.anchorY! * 100 + '%'
+        box.style.transform =
+          'rotate(' + -style.rotation! + 'deg) scale(' + style.scale.join(',') + ')'
+      }
       if (style.outline) {
         if (style.outline.radius) box.style.background = 'var(--caption-outlined-background)'
         box.style.paintOrder = 'stroke fill'
@@ -127,7 +180,7 @@ export function renderCues(
         const shift = style.shadow.offset * 100
         box.style.textShadow = shift ? `${shift}cqh ${shift}cqh ${style.shadow.color}` : 'none'
       }
-      box.style.fontFamily = fonts?.get(cue) ?? 'inherit'
+      box.style.fontFamily = fonts.get(cue) ?? 'inherit'
       if (style.bold) box.style.fontWeight = 'bold'
       if (style.italic) box.style.fontStyle = 'italic'
       if (style.underline || style.strike)
@@ -139,7 +192,12 @@ export function renderCues(
           .trim()
     }
     content(box, cue)
-    if (cue.x === undefined) {
+    if (cue.secondary) {
+      box.style.order = '-1'
+      box.style.fontSize = '0.85em'
+      box.setAttribute('aria-hidden', 'true')
+    }
+    if (cue.secondary || cue.x === undefined) {
       dialogue.push(box)
       fragment.append(box)
       continue
@@ -175,10 +233,27 @@ export function renderCues(
     box.style.textAlign = align ?? 'center'
     group.append(box)
   }
+  // The content box excludes the controls. Leave room for both languages at
+  // large text sizes, including the 1px gaps between adjacent boxes.
+  const paired = dialogue.length > 1 && cues.some((cue) => cue.secondary)
+  overlay.style.containerType = paired ? 'size' : ''
+  if (paired) {
+    const scale = (box: HTMLElement) => (box.style.order === '-1' ? 0.85 : 1)
+    const lines = dialogue.reduce(
+      (sum, box) => sum + scale(box) * box.textContent.split('\n').length,
+      0,
+    )
+    for (const box of dialogue) {
+      const ratio = scale(box)
+      const limit = (100 * ratio) / (1.35 * lines)
+      box.style.fontSize = `min(${ratio}em, max(8px, ${limit}cqh - 1px))`
+    }
+  }
   if (announcements) {
     // The persistent text is the only accessible copy while announcing.
     // Replacing a styled box must not remove and add a still-active phrase.
     for (const child of fragment.children) {
+      if (child.hasAttribute('aria-hidden')) continue
       child.setAttribute('aria-hidden', 'true')
       child.setAttribute('data-xvp-visual', '')
     }

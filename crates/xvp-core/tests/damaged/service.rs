@@ -117,6 +117,7 @@ impl Host<'_> {
             surface: random.once_in(3).then_some((320, 180)),
             overload: random.once_in(6).then_some(360),
             licences: random.once_in(2),
+            embedded_fonts: random.once_in(2),
             alternatives: random.once_in(4),
             history: History::new(random.once_in(3).then_some(60)).unwrap(),
             distance: random.once_in(4).then_some(Time::from_millis(3_000)),
@@ -199,7 +200,9 @@ impl Host<'_> {
                 assert!(Time::ZERO <= start && start <= end, "{start:?} {end:?}");
                 assert!(distance >= Time::ZERO);
             }
-            Command::Cues { from, until, cues } => {
+            Command::Cues {
+                from, until, cues, ..
+            } => {
                 assert!(from <= until);
                 for cue in cues.into_iter().flatten() {
                     assert!(cue.start.is_finite() && cue.start < cue.end);

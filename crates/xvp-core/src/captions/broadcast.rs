@@ -99,6 +99,7 @@ struct Change {
     time: f64,
     target: Option<(usize, Service)>,
     text: String,
+    rows: Vec<cea608::Rows>,
 }
 
 #[derive(Default)]
@@ -228,20 +229,31 @@ impl Broadcast {
         result
     }
 
-    fn record(&mut self, time: f64, target: Option<(usize, Service)>, text: String) {
-        self.bytes += text.len();
-        self.history.push_back(Change { time, target, text });
+    fn record(
+        &mut self,
+        time: f64,
+        target: Option<(usize, Service)>,
+        text: String,
+        rows: Vec<cea608::Rows>,
+    ) {
+        self.bytes += text.len() + size_of_val(rows.as_slice());
+        self.history.push_back(Change {
+            time,
+            target,
+            text,
+            rows,
+        });
         while self.history.len() > 8192 || self.bytes > super::MAX_BYTES {
             let Some(old) = self.history.pop_front() else {
                 break;
             };
-            self.bytes -= old.text.len();
+            self.bytes -= old.text.len() + size_of_val(old.rows.as_slice());
         }
     }
 
     fn reset(&mut self, at: f64) {
         if self.active.take().is_some() {
-            self.record(at, None, String::new());
+            self.record(at, None, String::new(), Vec::new());
         }
         self.screens = None;
     }
@@ -327,10 +339,11 @@ impl Broadcast {
                     return;
                 }
                 let Some(screens) = &self.screens else { return };
+                let mut rows = Vec::new();
                 let (service, text) = if cc != 0 {
                     let n = cc.trailing_zeros() as u8;
                     cc &= cc - 1;
-                    (Service::Analog(n), screens.analog.text(n))
+                    (Service::Analog(n), screens.analog.read(n, &mut rows))
                 } else {
                     let n = dtv.trailing_zeros() as u8;
                     dtv &= dtv - 1;
@@ -338,7 +351,7 @@ impl Broadcast {
                 };
                 changes -= 1;
                 budget = budget.saturating_sub(text.len());
-                self.record(time, Some((group.id, service)), text);
+                self.record(time, Some((group.id, service)), text, rows);
             }
         }
         if packets.len() <= MAX_PREROLL_UNITS {
@@ -363,30 +376,184 @@ impl Broadcast {
     /// codes. Identical consecutive screens are one continuous cue.
     pub fn cues(&self, group: usize, service: Service) -> Vec<Cue> {
         let mut cues = Vec::<Cue>::new();
-        let mut visible = false;
+        let mut previous: Option<&Change> = None;
+        let mut visible = 0;
         for event in &self.history {
             if event.target.is_some_and(|id| id != (group, service)) {
                 continue;
             }
-            if visible && let Some(last) = cues.last_mut() {
-                if last.text == event.text {
-                    continue;
-                }
-                last.end = event.time;
+            if previous.is_some_and(|p| p.text == event.text && p.rows == event.rows) {
+                continue;
             }
-            visible = !event.text.is_empty();
-            if visible {
+            previous = Some(event);
+            for cue in &mut cues[visible..] {
+                cue.end = event.time;
+            }
+            visible = cues.len();
+            let mut add = |text: &str, placement| {
                 cues.push(Cue {
                     start: event.time,
                     end: self.edge,
-                    text: event.text.clone(),
+                    text: text.to_owned(),
                     styles: Vec::new(),
-                    placement: None,
+                    placement,
+                    appearance: None,
                     picture: None,
-                });
+                })
+            };
+            if event.rows.is_empty() && !event.text.is_empty() {
+                add(&event.text, None);
+            }
+            let mut from = 0;
+            for rows in &event.rows {
+                let end = usize::from(rows.end);
+                add(&event.text[from..end], Some(rows.placement()));
+                from = end + 1;
             }
         }
         cues.retain(|c| c.start < c.end);
+        cues
+    }
+}
+
+/// Caption services discovered while the file reader hands pictures to a decoder.
+/// Keep only the caption bytes, never the pictures. Decode in presentation order.
+#[derive(Default)]
+pub struct FileCaptions {
+    state: Broadcast,
+    services: Vec<Service>,
+    pending: Vec<(f64, [u8; 3])>,
+    through: f64,
+    replay: Option<f64>,
+}
+
+impl FileCaptions {
+    /// A seek empties the decoder, but keeps track numbers stable.
+    pub fn seek(&mut self) {
+        self.state = Broadcast::default();
+        self.through = 0.;
+        self.replay = None;
+        self.discard_pending();
+    }
+
+    /// Discard an incomplete scan without losing the commands that arrived
+    /// concurrently from the new playback position.
+    pub fn skip_gap(&mut self, time: f64) {
+        let mut pending = std::mem::take(&mut self.pending);
+        self.seek();
+        pending.retain(|(at, _)| *at >= time);
+        self.pending = pending;
+    }
+
+    /// Is the caption screen at this moment still known?
+    pub fn covers(&self, time: f64) -> bool {
+        time <= self.through && self.state.history.front().is_some_and(|c| c.time <= time)
+    }
+
+    /// Resume scanning a forward gap after the last complete screen. Earlier
+    /// pictures at the preceding key frame must not repeat a paint command.
+    pub fn resume_at(&self, time: f64) -> f64 {
+        if time > self.through {
+            self.through
+        } else {
+            0.
+        }
+    }
+
+    /// Do not apply a second copy of a command when the picture reader
+    /// restarts at a key frame in a range we have already seen.
+    pub fn revisit(&mut self, time: f64) {
+        if self.covers(time) {
+            self.discard_pending();
+            self.replay = Some(self.through);
+        } else {
+            self.seek();
+        }
+    }
+
+    /// When returning inside the known history, only the unshown pictures go away.
+    pub fn discard_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Take one demultiplexed picture or QuickTime closed-caption sample.
+    pub fn push(&mut self, codec: &str, config: &[u8], data: &[u8], time: f64) {
+        if !time.is_finite() || data.len() > 16 << 20 || self.replay.is_some_and(|end| time <= end)
+        {
+            return;
+        }
+        let units = cea_video::picture(codec, config, data, time);
+        if units.len() + self.pending.len() <= MAX_PREROLL_UNITS {
+            self.pending.extend(units);
+        }
+    }
+
+    /// Apply all complete screens up to a decode watermark. A B picture can
+    /// still arrive before a reference picture that was handed over first.
+    pub fn advance(&mut self, through: f64) -> bool {
+        // Infinity flushes the queue. It cannot certify an unseen range.
+        if through.is_finite() {
+            self.through = self.through.max(through);
+        }
+        if self.pending.is_empty() {
+            return false;
+        }
+        crate::order::sort_by_key(&mut self.pending, |p| crate::order::rank(p.0));
+        let count = self.pending.partition_point(|p| p.0 <= through);
+        if count == 0 {
+            return false;
+        }
+        let units: Vec<_> = self.pending.drain(..count).collect();
+        self.through = self.through.max(units[count - 1].0);
+        let start = self.state.edge;
+        let end = (units[count - 1].0 + 0.000001).max(start + 0.000001);
+        let span = Interval {
+            group: Group {
+                id: 1,
+                analog: 0x1e,
+                digital: !1,
+            },
+            epoch: 0,
+            start,
+            end,
+            offset: 0.,
+            gap: false,
+        };
+        self.state.apply(span, Some(units));
+        let mut changed = false;
+        for change in self
+            .state
+            .history
+            .iter()
+            .rev()
+            .take_while(|c| c.time >= start)
+        {
+            changed = true;
+            if let Some((_, service)) = change.target
+                && !change.text.is_empty()
+                && !self.services.contains(&service)
+            {
+                self.services.push(service);
+            }
+        }
+        changed
+    }
+
+    /// Services that have shown text, in order of discovery.
+    pub fn services(&self) -> &[Service] {
+        &self.services
+    }
+
+    /// What has appeared so far. A screen stays until an erase or a new one.
+    pub fn cues(&self, service: Service) -> Vec<Cue> {
+        let mut cues = self.state.cues(1, service);
+        for cue in cues
+            .iter_mut()
+            .rev()
+            .take_while(|c| c.end == self.state.edge)
+        {
+            cue.end = f64::INFINITY;
+        }
         cues
     }
 }
@@ -419,6 +586,76 @@ mod tests {
             pair(0.5, b'B', b'o'),
             pair(0.5, b'a', b't'),
         ]
+    }
+
+    #[test]
+    fn file_captions_wait_for_earlier_pictures_and_drop_unshown_ones_on_seek() {
+        let mut cc = FileCaptions::default();
+        let write = b"\0\0\x01\xb2GA94\x03\x42\xff\xfc\x94\x29\xfc\xc8\xe9\xff";
+        let erase = b"\0\0\x01\xb2GA94\x03\x41\xff\xfc\x94\x2c\xff";
+        cc.push("mpeg2video", &[], erase, 4.);
+        assert!(!cc.advance(1.));
+        cc.push("mpeg2video", &[], write, 2.);
+        assert!(cc.advance(2.));
+        // The erase at four is still pending. Only the first two seconds are known.
+        assert_eq!(cc.resume_at(40.), 2.);
+        assert_eq!(cc.resume_at(4.), 2.);
+        assert_eq!(cc.resume_at(2.), 0.);
+        assert_eq!(cc.resume_at(1.), 0.);
+        cc.discard_pending();
+        cc.push("mpeg2video", &[], erase, f64::NAN);
+        assert!(!cc.advance(f64::INFINITY));
+        let cues = cc.cues(CC1);
+        assert_eq!(cues.len(), 1);
+        assert_eq!((&*cues[0].text, cues[0].end), ("Hi", f64::INFINITY));
+        cc.push("mpeg2video", &[], erase, 5.);
+        assert!(cc.advance(5.));
+        assert_eq!(cc.cues(CC1)[0].end, 5.);
+        cc.revisit(3.);
+        cc.push("mpeg2video", &[], write, 2.);
+        assert!(!cc.advance(5.));
+        assert_eq!(cc.cues(CC1).len(), 1);
+        cc.revisit(8.);
+        assert_eq!(cc.resume_at(40.), 0.);
+        assert!(cc.cues(CC1).is_empty());
+        assert_eq!(cc.services(), &[CC1]);
+    }
+
+    #[test]
+    fn a_failed_scan_preserves_packets_queued_by_playback() {
+        let mut cc = FileCaptions::default();
+        let write = b"\0\0\x01\xb2GA94\x03\x42\xff\xfc\x94\x29\xfc\xc8\xe9\xff";
+        cc.push("mpeg2video", &[], write, 1.);
+        assert!(cc.advance(1.));
+        cc.push("mpeg2video", &[], write, 40.);
+        cc.push("mpeg2video", &[], write, 10.);
+        cc.skip_gap(40.);
+        assert!(!cc.advance(39.));
+        assert!(cc.cues(CC1).is_empty());
+        assert!(cc.advance(40.));
+        let cues = cc.cues(CC1);
+        assert_eq!((&*cues[0].text, cues[0].start), ("Hi", 40.));
+    }
+
+    #[test]
+    fn a_quicktime_caption_track_keeps_line_21_time_between_samples() {
+        let mut cc = FileCaptions::default();
+        let sample = b"\0\0\0\x08free\0\0\0\x0ccdat\x94\x29\xc8\xe9";
+        cc.push("eia_608", &[], sample, 1.);
+        cc.push("c608", &[], b"\0\0\0\x0acdat\x94\x2c", 2.);
+        assert!(cc.advance(2.));
+        assert_eq!(cc.services(), &[CC1]);
+        let cues = cc.cues(CC1);
+        assert_eq!(cues.len(), 1);
+        assert_eq!((&*cues[0].text, cues[0].end), ("Hi", 2.));
+        assert!((cues[0].start - 1.03337).abs() < 0.00001);
+        cc.seek();
+        for n in 0..sample.len() {
+            cc.push("c608", &[], &sample[..n], 3.);
+        }
+        cc.push("c608", &[], b"\0\0\0\x0dcdat\x94\x29\xc8\xe9x", 4.);
+        assert!(!cc.advance(f64::INFINITY));
+        assert!(cc.cues(CC1).is_empty());
     }
 
     #[test]
@@ -467,6 +704,51 @@ mod tests {
         ] {
             assert_eq!(Service::parse(id), None, "{id}");
         }
+    }
+
+    #[test]
+    fn separate_speakers_keep_their_rows_and_columns_in_pop_and_paint_modes() {
+        for mode in [0x20, 0x29] {
+            let mut cc = Broadcast::default();
+            let mut pairs = vec![
+                pair(0.5, 0x14, mode),
+                pair(0.5, 0x11, 0x40),
+                pair(0.5, b'H', b'i'),
+                pair(0.5, 0x14, 0x7c),
+                pair(0.5, b'O', b'K'),
+            ];
+            if mode == 0x20 {
+                pairs.push(pair(0.5, 0x14, 0x2f));
+            }
+            pairs.push(pair(1.5, 0x14, 0x2c));
+            cc.apply(span(0.), Some(pairs));
+            let cues = cc.cues(1, CC1);
+            assert_eq!(cues.len(), 2);
+            let top = cues[0].placement.unwrap();
+            let bottom = cues[1].placement.unwrap();
+            assert!(top.y < 0.3 && top.x < 0.25 && bottom.y > 0.7 && bottom.x > 0.75);
+            assert_eq!((&*cues[0].text, &*cues[1].text), ("Hi", "OK"));
+            assert!(cues.iter().all(|c| (c.start, c.end) == (0.5, 1.5)));
+        }
+    }
+
+    #[test]
+    fn rolling_text_stays_at_its_base_row() {
+        let mut cc = Broadcast::default();
+        cc.apply(
+            span(0.),
+            Some(vec![
+                pair(0., 0x14, 0x25),
+                pair(0., b'O', b'n'),
+                pair(1., 0x14, 0x2d),
+                pair(1., b'I', b'n'),
+            ]),
+        );
+        let cues = cc.cues(1, CC1);
+        assert_eq!(cues[1].text, "On\nIn");
+        let at = cues[0].placement.unwrap();
+        assert_eq!(at.anchor_y, 1.);
+        assert_eq!(cues[1].placement, Some(at));
     }
 
     #[test]
@@ -555,8 +837,8 @@ mod tests {
         assert!(cc.screens.is_none());
         assert!(cc.cues(1, CC1).last().unwrap().end < 2.);
         let target = Some((1, CC1));
-        cc.record(2., target, "A".repeat(super::super::MAX_BYTES));
-        cc.record(3., target, "B".into());
+        cc.record(2., target, "A".repeat(super::super::MAX_BYTES), Vec::new());
+        cc.record(3., target, "B".into(), Vec::new());
         assert_eq!(cc.history.len(), 1);
         assert_eq!(cc.bytes, 1);
     }

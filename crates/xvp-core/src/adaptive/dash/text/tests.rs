@@ -19,6 +19,33 @@ fn manifest(text: &str) -> String {
 }
 
 #[test]
+fn a_caption_service_has_one_name_even_among_bad_descriptors() {
+    let input = r#"<AdaptationSet>
+        <Accessibility schemeIdUri="urn:scte:dash:cc:cea-608:2015" value="eng;fra;deu;ita;spa"/>
+        <Accessibility schemeIdUri="urn:scte:dash:cc:cea-708:2015" value="eng;fra"/>
+        <Accessibility schemeIdUri="urn:scte:dash:cc:cea-708:2015" value="0=lang:spa;64=lang:por;1=lang:rus;3=bad;4=lang:eng!;5=lang:ita"/>
+    </AdaptationSet>"#;
+    let doc = roxmltree::Document::parse(input).unwrap();
+    let services = super::closed_captions(doc.root_element());
+    let names: Vec<_> = services
+        .iter()
+        .map(|s| (s.label.as_str(), s.language.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("CC1", "eng"),
+            ("CC2", "fra"),
+            ("CC3", "deu"),
+            ("CC4", "ita"),
+            ("SERVICE1", "eng"),
+            ("SERVICE2", "fra"),
+            ("SERVICE5", "ita"),
+        ]
+    );
+}
+
+#[test]
 fn heavily_padded_inherited_labels_and_bases_keep_their_trimmed_values() {
     let padding = " ".repeat(512 * 1024);
     let reps = "<Representation/>".repeat(MAX_VARIANTS);
@@ -205,15 +232,15 @@ fn fragmented_text_requires_an_initialization_and_a_supported_sample_entry() {
     );
     let p = parse_at(&xml, false, |_| None).unwrap();
     let tracks = &p.periods[0].text;
-    assert_eq!(tracks.len(), 3);
-    for (track, path) in tracks.iter().zip(["main.mp4", "imsc.mp4"]) {
+    assert_eq!(tracks.len(), 4);
+    for (track, path) in tracks.iter().zip(["main.mp4", "imsc.mp4", "image.mp4"]) {
         assert_eq!(track.mime, "stpp");
         let segment = track.segments.get(2).unwrap();
         assert_eq!(segment.init.unwrap().path, path);
         assert_eq!(segment.media.path, "3.m4s");
     }
-    assert_eq!(tracks[2].mime, "wvtt");
-    let segment = tracks[2].segments.get(0).unwrap();
+    assert_eq!(tracks[3].mime, "wvtt");
+    let segment = tracks[3].segments.get(0).unwrap();
     assert_eq!(segment.init.unwrap().range, Some((0, 99)));
     assert_eq!(segment.media.range, Some((100, 200)));
 }

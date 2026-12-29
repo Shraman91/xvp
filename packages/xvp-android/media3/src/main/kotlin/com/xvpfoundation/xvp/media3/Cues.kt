@@ -2,13 +2,17 @@
 
 package com.xvpfoundation.xvp.media3
 
+import android.graphics.Bitmap
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.text.Layout
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import androidx.annotation.OptIn
 import androidx.media3.common.text.Cue as Media3Cue
@@ -19,15 +23,18 @@ import com.xvpfoundation.xvp.CueDirection
 import com.xvpfoundation.xvp.CuePlacement
 import com.xvpfoundation.xvp.CueStyle
 import com.xvpfoundation.xvp.InternalXvpApi
-
-internal fun List<Cue>.cueGroup(): CueGroup =
-    if (isEmpty()) CueGroup.EMPTY_TIME_ZERO else CueGroup(map { it.media3() }, maxOf { it.start }.inWholeMicroseconds)
+import com.xvpfoundation.xvp.visibleImages
 
 @kotlin.OptIn(InternalXvpApi::class)
-private fun Cue.media3(): Media3Cue {
+internal fun List<Cue>.cueGroup(): CueGroup {
+    if (isEmpty()) return CueGroup.EMPTY_TIME_ZERO
+    val video = RectF(0f, 0f, 1f, 1f)
+    val images = visibleImages(video, video)
+    return CueGroup(mapIndexed { at, cue -> cue.media3(images[at]) }, maxOf { it.start }.inWholeMicroseconds)
+}
+
+private fun Cue.media3(image: Pair<Bitmap, RectF>?): Media3Cue {
     val cue = Media3Cue.Builder()
-    // One of the app has no place, and covers the whole video.
-    val image = visibleImage ?: image?.let { it to RectF(0f, 0f, 1f, 1f) }
     val placement = placement
     when {
         image != null -> {
@@ -65,6 +72,8 @@ private fun SpannableString.set(span: Any, start: Int, end: Int) {
 }
 
 private fun CueStyle.spans(): List<Any> = buildList {
+    color?.let { add(ForegroundColorSpan(it)) }
+    if (Build.VERSION.SDK_INT >= 28) typeface?.let { add(TypefaceSpan(it)) }
     if (isBold) add(StyleSpan(Typeface.BOLD))
     if (isItalic) add(StyleSpan(Typeface.ITALIC))
     if (isUnderlined) add(UnderlineSpan())

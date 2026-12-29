@@ -14,6 +14,9 @@ import kotlin.math.max
  */
 internal data class CueLook(val style: SubtitleStyle, val line: Float) {
 
+    /** The caption settings of the viewer take precedence over a film's colors and fonts. */
+    val followsFilm = style == SubtitleStyle(scale = style.scale)
+
     val textSize: Float = run {
         val sample = TextPaint()
         sample.typeface = style.typeface
@@ -49,8 +52,19 @@ internal abstract class CueText(
     abstract val width: Float
     abstract val height: Float
 
+    protected val appearance = cues.first().appearance?.takeIf { look.followsFilm }
+
+    val opacity: Float = appearance?.opacity ?: 1f
+
     /** Draws at the origin of [canvas], and makes no object. [filled] is a paint for the background. */
     fun draw(canvas: Canvas, filled: Paint) {
+        appearance?.let { line ->
+            val anchor = cues.first().placement
+            val x = width * (anchor?.anchorX ?: 0.5f)
+            val y = height * (anchor?.anchorY ?: 1f)
+            canvas.rotate(-line.rotation, x, y)
+            canvas.scale(line.scaleX, line.scaleY, x, y)
+        }
         val window = look.style.windowColor
         if (Color.alpha(window) > 0) {
             filled.color = window

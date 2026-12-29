@@ -48,6 +48,7 @@
     <string name="xvp_no_sound">لا يمكن تشغيل الصوت هنا.</string>
 
     <string name="xvp_settings">الإعدادات</string>
+    <string name="xvp_second_language">اللغة الثانية</string>
     <string name="xvp_subtitles">الترجمة</string>
     <string name="xvp_audio">الصوت</string>
     <string name="xvp_quality">الجودة</string>
@@ -61,6 +62,12 @@
     <string name="xvp_automatic">تلقائي</string>
     <string name="xvp_automatic_now">تلقائي (%1$s)</string>
     <string name="xvp_usual_speed">عادية</string>
+    <string name="xvp_subtitle_delay">توقيت الترجمة</string>
+    <string name="xvp_in_sync">متزامنة</string>
+    <string name="xvp_earlier">أبكر بمقدار %1$s</string>
+    <string name="xvp_later">لاحقًا بمقدار %1$s</string>
+    <string name="xvp_read_subtitles">قراءة الترجمة بصوت عالٍ</string>
+    <string name="xvp_stop_reading_subtitles">إيقاف قراءة الترجمة</string>
     <string name="xvp_subtitle_settings">الحجم والنمط</string>
     <string name="xvp_back">رجوع</string>
 

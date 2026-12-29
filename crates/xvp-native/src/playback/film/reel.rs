@@ -75,6 +75,8 @@ pub struct Reel {
     /// stays on the screen, and that can be all there is to see.
     pauses: bool,
     cursor: Cursor,
+    /// Offset of the key frame where the picture decoder needs to start.
+    pub caption_only_until: Option<u64>,
     /// Samples that were found and are not loaded or given yet, in decoding order.
     queue: VecDeque<Sample>,
     /// Where those of them lie that begin another recording.
@@ -149,7 +151,14 @@ impl Reel {
         let clock = Timescale::new(format.track.scale)?;
         let about = file.about().tracks.get(track)?;
         let packing = Some(&about.packing).filter(|packing| packing.needs_unpacking());
-        let mut cursor = file.seek(track, (from + origin).as_seconds())?;
+        // A QuickTime caption sample may only update part of the screen.
+        // Rebuild it from the commands in this track, independently of video.
+        let start = if about.codec == "eia_608" {
+            Time::ZERO
+        } else {
+            from
+        };
+        let mut cursor = file.seek(track, (start + origin).as_seconds())?;
         cursor.lead(lead);
         if build_up(format.track.codec) {
             cursor.build_up();
@@ -163,6 +172,7 @@ impl Reel {
             lead,
             pauses,
             cursor,
+            caption_only_until: None,
             queue: VecDeque::new(),
             starts: VecDeque::new(),
             need: None,
@@ -187,10 +197,22 @@ impl Reel {
     }
 
     /// Start again at another moment. Media until then stays where it is.
-    pub fn restart(&mut self, file: &File, from: Time, length: Time) {
+    pub fn restart(&mut self, file: &File, from: Time, length: Time, captions: Option<Time>) {
         let format = Arc::clone(&self.format);
         let (track, lead, pauses) = (self.track, self.lead, self.pauses);
-        if let Some(reel) = Self::new(file, track, format, lead, pauses, from, length) {
+        if let Some(mut reel) = Self::new(file, track, format, lead, pauses, from, length) {
+            // An index can tell us where to start decoding pictures even
+            // when we read earlier ones for caption commands.
+            if let Some(cursor) = captions
+                .filter(|&at| at < from)
+                .and_then(|at| file.seek(track, (at + reel.origin).as_seconds()))
+            {
+                if let Step::Done(Some(first)) = file.next(&mut reel.cursor) {
+                    reel.caption_only_until = Some(first.offset);
+                }
+                reel.cursor = cursor;
+                reel.cursor.lead(lead);
+            }
             let mut before = std::mem::replace(self, reel);
             // What nobody read in between is no hole of the film.
             let joins = before.is_done() || from <= before.edge() + ROUNDING;
@@ -304,6 +326,9 @@ impl Reel {
             self.decoding = Decoding::new(self.format.track.held());
         }
         let end = present + duration;
+        if self.caption_only_until == Some(sample.offset) || end > self.from {
+            self.caption_only_until = None;
+        }
         let decode = if self.kind() == Kind::Video {
             let next = self.queue.iter().filter(|next| !next.more);
             let next = next.map(|next| next.time);
@@ -492,6 +517,11 @@ impl Reel {
             near
         });
         coming.map(|sample| self.present(sample)).min()
+    }
+
+    /// Match a caption scan to playback in decoding order, even with B pictures.
+    pub fn last_offset(&self) -> Option<u64> {
+        self.given.back().map(|sample| sample.2)
     }
 
     /// The end of the last media that was given.

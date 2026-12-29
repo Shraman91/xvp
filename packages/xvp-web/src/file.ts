@@ -364,10 +364,11 @@ export function packets<T extends Track>(
   fullReader: boolean,
   index?: number,
   queue?: OutputQueue,
+  watch?: (packet: reader.Packet) => void,
 ): ReadableStream<Chunk<T>> {
   signal.throwIfAborted()
   const known = fullReader ? undefined : files.get(file)
-  if (!known?.file) return reader.packets(file, track, start, signal, fullReader, index)
+  if (!known?.file) return reader.packets(file, track, start, signal, fullReader, index, watch)
   const make = track === 'video' ? EncodedVideoChunk : EncodedAudioChunk
   async function* chunks(source: Known) {
     for await (const sample of samples(
@@ -379,6 +380,7 @@ export function packets<T extends Track>(
       queue,
     )) {
       if ('reached' in sample) continue
+      watch?.(sample)
       const { data, timestamp, key } = sample
       const type = key ? 'key' : 'delta'
       yield new make({ type, timestamp, data, transfer: [data.buffer] }) as Chunk<T>
@@ -426,9 +428,11 @@ export function textPackets(
   start: number,
   fullReader: boolean,
   embeddedFonts: boolean,
+  raw: boolean,
 ): ReadableStreamDefaultReader<TextPacket> {
   const known = fullReader ? undefined : files.get(file)
-  if (!known?.file) return reader.textPackets(file, signal, index, start, fullReader, embeddedFonts)
+  if (!known?.file)
+    return reader.textPackets(file, signal, index, start, fullReader, embeddedFonts, raw)
   const { origin, tracks, fonts } = known.info
   async function* cues(source: Known): AsyncGenerator<TextPacket, void, undefined> {
     const { codec, extra, lines } = tracks[index]!
@@ -447,7 +451,13 @@ export function textPackets(
       const until = 'reached' in sample ? sample.reached : sample.timestamp
       const at = until / 1e6 - origin
       if ('data' in sample)
-        yield { start: at, duration: sample.duration / 1e6, data: sample.data, lines }
+        yield {
+          start: at,
+          duration: sample.duration / 1e6,
+          data: sample.data,
+          lines,
+          cdat: codec === 'eia_608',
+        }
       yield { start: at, duration: 0, data: new Uint8Array() }
     }
   }

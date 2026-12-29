@@ -238,6 +238,8 @@ pub struct Period {
 
 /// One DASH representation with an independent media timescale.
 pub struct Rendition {
+    /// Closed captions carried by this video adaptation set.
+    pub(crate) captions: Arc<Vec<super::hls::ClosedCaption>>,
     /// Dynamic range as SDR, PQ or HLG, if declared.
     pub range: Option<&'static str>,
     /// What the manifest declares about size, rate and channels.
@@ -770,9 +772,16 @@ fn rendition<'a, 'input>(
                 base_lead = add_lead(base_lead, value);
             }
         }
-        if choice.is_none() && text_mime.is_none() {
+        if choice.is_none() {
+            // Optional tracks can share a long run of comments between URLs.
+            let scans = if text_mime.is_some() {
+                MAX_VARIANTS
+            } else {
+                usize::MAX
+            };
             let more = node
                 .next_siblings()
+                .take(scans)
                 .take_while(|n| !n.is_element() || n.has_tag_name("BaseURL"))
                 .filter(|n| n.has_tag_name("BaseURL") && n.text().is_some());
             let all: Vec<_> = more.take(MAX_MIRRORS).collect();
@@ -785,8 +794,23 @@ fn rendition<'a, 'input>(
     let mut mirrors = Vec::new();
     if let Some((at, all)) = choice {
         for (index, node) in all.into_iter().enumerate() {
-            let base = node.text().unwrap_or_default().trim();
-            budget.charge(base.len())?;
+            let base = shared.trimmed(node).unwrap_or_default();
+            if text_mime.is_some() {
+                if base.is_empty()
+                    || base.len() > MAX_REFERENCE
+                    || base.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                // A mirror retains the entire inherited chain and its service name.
+                let extra = node.attribute("serviceLocation").map_or(0, str::len);
+                let bytes = bases.iter().map(String::len).sum::<usize>() - bases[at].len();
+                if budget.charge(bytes + base.len() + extra).is_err() {
+                    break;
+                }
+            } else {
+                budget.charge(base.len())?;
+            }
             let mut bases = bases.clone();
             bases[at] = base.into();
             mirrors.push(Mirror {
@@ -809,6 +833,7 @@ fn rendition<'a, 'input>(
     let local_file = text_mime.is_some() && text::local_file(rep, &bases, shared);
     let has_base = !bases.is_empty();
     let made = |index_range, chunked, segments| Rendition {
+        captions: Arc::default(),
         range: None,
         shape: Shape::default(),
         description: false,
@@ -1296,6 +1321,7 @@ pub fn parse_at(
                     && node.attribute("schemeIdUri") == Some("urn:mpeg:dash:role:2011")
                     && node.attribute("value") == Some("main")
             });
+            let services = Arc::new(text::closed_captions(set));
             for rep in set.children().filter(|n| n.has_tag_name("Representation")) {
                 let kind = ["contentType", "mimeType"]
                     .iter()
@@ -1353,6 +1379,8 @@ pub fn parse_at(
                 let is_sound = kind == "audio" || kind.starts_with("audio/");
                 if is_sound {
                     level.label = text::label(rep, &level.language, &mut shared);
+                } else {
+                    level.captions = Arc::clone(&services);
                 }
                 level.description = description && is_sound;
                 level.main = main;

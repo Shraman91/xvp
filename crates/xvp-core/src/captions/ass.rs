@@ -1,7 +1,11 @@
-//! Static ASS and SSA presentation. Never execute commands or forward
+//! ASS and SSA presentation. Never execute commands or forward
 //! arbitrary declarations, font paths or style names to a platform renderer.
+mod animation;
 use crate::decimal;
 use crate::map::Map;
+pub(super) use animation::Program;
+pub use animation::{Drawing, Frame, Syllable};
+use animation::{Effects, angle, scale};
 
 fn name(value: &str) -> Option<String> {
     let value = value.trim();
@@ -74,6 +78,53 @@ pub fn font_family(bytes: &[u8]) -> Option<String> {
     family
 }
 
+// An animated transform contains ordinary-looking commands, including nested
+// clip coordinates. Its target values are not the static style of the event.
+pub(super) fn static_commands(input: &str) -> impl Iterator<Item = &str> {
+    commands(input).filter(|s| !s.starts_with("t("))
+}
+
+fn commands(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (_, tail) = input.split_once('\\')?;
+        let tag = tail.trim_start();
+        let end = if tag.starts_with("t(") {
+            let mut depth = 0;
+            tag.bytes().position(|byte| {
+                if byte == b'(' {
+                    depth += 1;
+                }
+                if byte == b')' {
+                    depth -= 1;
+                    return depth == 0;
+                }
+                false
+            })? + 1
+        } else {
+            tag.find('\\').unwrap_or(tag.len())
+        };
+        input = &tag[end..];
+        Some(tag[..end].trim_end())
+    })
+}
+
+fn opacity(input: &str) -> Option<u32> {
+    let value = input
+        .strip_prefix("&H")
+        .or_else(|| input.strip_prefix("&h"))?;
+    Some(u32::from(
+        255 - u8::from_str_radix(value.trim_end_matches('&'), 16).ok()?,
+    ))
+}
+
+pub(super) fn primary(command: &str) -> Option<u32> {
+    color(
+        command
+            .strip_prefix("1c")
+            .or_else(|| command.strip_prefix('c'))?,
+    )
+}
+
 fn color(input: &str) -> Option<u32> {
     let s = input.trim().trim_end_matches('&');
     let value = if let Some(hex) = s.strip_prefix("&H").or_else(|| s.strip_prefix("&h")) {
@@ -98,18 +149,23 @@ fn depth(input: &str) -> Option<f64> {
 #[derive(Clone, Debug)]
 struct Style {
     family: Option<String>,
-    size: f64,
-    rgba: u32,
     align: u8,
     flags: u8,
-    outline: Option<f64>,
-    shadow: Option<f64>,
-    edge: u32,
-    back: u32,
+    paint: Paint,
+}
+
+// Style overrides and transform targets use the same units and color order.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Paint {
+    size: f64,
+    scale: [f64; 2],
+    rotation: f64,
+    colors: [u32; 4],
+    strokes: [Option<f64>; 2],
 }
 
 /// Static properties of a single event. Dimensions are fractions of the picture.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Appearance {
     /// Requested family. Use only as a key into the file's approved font map.
     pub family: Option<String>,
@@ -126,6 +182,7 @@ pub struct Appearance {
     /// Outline radius and shadow offset in fractions of the picture height, with RGBA colors.
     pub outline: Option<(f64, u32)>,
     pub shadow: Option<(f64, u32)>,
+    effects: Option<Effects>,
 }
 
 /// Styles and script geometry shared by events in one track.
@@ -205,13 +262,19 @@ impl Script {
                 id,
                 Style {
                     family: name(field("Fontname")),
-                    size: number(field("Fontsize")).unwrap_or(20.),
-                    rgba: color(field("PrimaryColour")).unwrap_or(u32::MAX),
                     align: align.clamp(1, 9),
-                    outline: depth(field("Outline")),
-                    shadow: depth(field("Shadow")),
-                    edge: color(field("OutlineColour")).unwrap_or(255),
-                    back: color(field("BackColour")).unwrap_or(255),
+                    paint: Paint {
+                        size: number(field("Fontsize")).unwrap_or(20.),
+                        colors: [
+                            color(field("PrimaryColour")).unwrap_or(u32::MAX),
+                            color(field("SecondaryColour")).unwrap_or(0xff0000ff),
+                            color(field("OutlineColour")).unwrap_or(255),
+                            color(field("BackColour")).unwrap_or(255),
+                        ],
+                        scale: [field("ScaleX"), field("ScaleY")].map(|s| scale(s).unwrap_or(1.)),
+                        rotation: angle(field("Angle")).unwrap_or(0.),
+                        strokes: [depth(field("Outline")), depth(field("Shadow"))],
+                    },
                     flags,
                 },
             );
@@ -221,7 +284,9 @@ impl Script {
 
     /// Apply supported leading overrides to a copy of the named style.
     pub fn event(&self, id: &str, text: &str) -> Option<Appearance> {
-        self.resolve(id, text).1
+        let mut program = Program::default();
+        super::markup::read(text, true, Some(&mut program))?;
+        self.resolve(id, text, Some(program)).1
     }
 
     /// Keep the position even when a viewer chooses their own font and colors.
@@ -229,32 +294,45 @@ impl Script {
         &self,
         id: &str,
         text: &str,
+        mut program: Option<Program>,
     ) -> (Option<super::Placement>, Option<Appearance>) {
         let known = self.styles.get(id.trim());
-        if known.is_none() && !text.trim_start().starts_with('{') {
+        if known.is_none() && program.is_none() && !text.trim_start().starts_with('{') {
             return (None, None);
         }
         let mut style = known.cloned().unwrap_or(Style {
             align: 2,
             family: None,
-            size: 20.,
-            rgba: u32::MAX,
             flags: 0,
-            outline: None,
-            shadow: None,
-            edge: 255,
-            back: 255,
+            paint: Paint {
+                size: 20.,
+                colors: [u32::MAX, 0xff0000ff, 255, 255],
+                scale: [1.; 2],
+                ..Paint::default()
+            },
         });
         let height = self.height.unwrap_or(288.);
         let width = self.width.unwrap_or(height * 4. / 3.);
         let mut position = None;
         let mut rest = text.trim_start();
-        while let Some((commands, next)) = rest.strip_prefix('{').and_then(|s| s.split_once('}')) {
+        while let Some((block, next)) = rest.strip_prefix('{').and_then(|s| s.split_once('}')) {
             rest = next;
-            if commands.contains("\\t(") {
-                continue;
-            }
-            for command in commands.split('\\').skip(1) {
+            for command in commands(block) {
+                if let Some(effects) = &mut program {
+                    if command.starts_with("t(") {
+                        effects.command(command);
+                        continue;
+                    }
+                    if command.starts_with('r') {
+                        effects.reset();
+                    }
+                }
+                if let Some(name) = command.strip_prefix('r') {
+                    if let Some(reset) = self.styles.get(name.trim()).or(known) {
+                        style = reset.clone();
+                    }
+                    continue;
+                }
                 if let Some(v) = command
                     .strip_prefix("an")
                     .and_then(|v| v.parse::<u8>().ok())
@@ -269,27 +347,11 @@ impl Script {
                         _ => {}
                     }
                 }
-                if let Some(v) = command.strip_prefix("bord").and_then(depth) {
-                    style.outline = Some(v);
-                }
-                if let Some(v) = command.strip_prefix("shad").and_then(depth) {
-                    style.shadow = Some(v);
-                }
-                if let Some(v) = command.strip_prefix("3c").and_then(color) {
-                    style.edge = (v & !255) | (style.edge & 255);
-                }
-                if let Some(v) = command.strip_prefix("fs").and_then(number) {
-                    style.size = v;
+                if style.paint.override_tag(command) {
+                    continue;
                 }
                 if let Some(v) = command.strip_prefix("fn").and_then(name) {
                     style.family = Some(v);
-                }
-                if let Some(v) = command
-                    .strip_prefix("1c")
-                    .or_else(|| command.strip_prefix('c'))
-                    .and_then(color)
-                {
-                    style.rgba = (v & !255) | (style.rgba & 255);
                 }
                 if let Some((x, y)) = command
                     .strip_prefix("pos(")
@@ -305,15 +367,19 @@ impl Script {
             }
         }
         let placement = keypad(style.align, position);
-        let appearance = known.map(|_| Appearance {
+        let effects = program
+            .and_then(|effects| effects.finish(style.paint, width, height, position.is_some()));
+        let paint = style.paint;
+        let appearance = (known.is_some() || effects.is_some()).then_some(Appearance {
+            effects,
             family: style.family,
-            size: (style.size / height).clamp(0.005, 0.5),
-            rgba: style.rgba,
+            size: (paint.size / height).clamp(0.005, 0.5),
+            rgba: paint.colors[0],
             align: style.align,
             position,
             flags: style.flags,
-            outline: style.outline.map(|n| ((n / height).min(0.1), style.edge)),
-            shadow: style.shadow.map(|n| ((n / height).min(0.1), style.back)),
+            outline: paint.strokes[0].map(|n| ((n / height).min(0.1), paint.colors[2])),
+            shadow: paint.strokes[1].map(|n| ((n / height).min(0.1), paint.colors[3])),
         });
         (placement, appearance)
     }
@@ -365,6 +431,27 @@ mod tests {
         assert!(s.event("Unknown", "a").is_none());
     }
     #[test]
+    fn static_overrides_preserve_alpha_and_ignore_animation_targets() {
+        let s = Script::parse(
+            "PlayResY: 400\n[V4+ Styles]\nFormat: Name, Outline, Shadow, BackColour\nStyle: Main,3,2,&H40000000\nStyle: Sign,1,4,&H80FF0000",
+        );
+        let text = r"{\bord2\t(0,100,\bord10\3c&HFFFFFF&)\4c&HFF0000&\3a&H40&}Sign";
+        let a = s.event("Main", text).unwrap();
+        assert_eq!(a.outline, Some((0.005, 0x000000bf)));
+        assert_eq!(a.shadow, Some((0.005, 0x0000ffbf)));
+        let a = s
+            .event("Main", r"{\alpha&H80&\1a&H00&\4a&HFF&}One")
+            .unwrap();
+        assert_eq!(a.rgba, 0xffffffff);
+        assert_eq!(a.outline.unwrap().1, 0x7f);
+        assert_eq!(a.shadow.unwrap().1, 0);
+        let a = s.event("Main", r"{\bord9\rSign}Two").unwrap();
+        assert_eq!(a.outline.unwrap().0, 1. / 400.);
+        assert_eq!(a.shadow, Some((0.01, 0x0000ff7f)));
+        assert_eq!(s.event("Main", r"{\bord9\r}A"), s.event("Main", "A"));
+    }
+
+    #[test]
     fn classic_format_reorders_columns_and_maps_top_alignment() {
         let s = Script::parse(
             "[V4 Styles]\nFormat: Alignment, Name, PrimaryColour, Fontname\nStyle: 6,Main,255,Face",
@@ -381,3 +468,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod animated_tests;

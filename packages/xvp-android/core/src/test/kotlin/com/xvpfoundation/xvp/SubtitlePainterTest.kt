@@ -46,6 +46,20 @@ class SubtitlePainterTest {
     }
 
     @Test
+    fun colorsOfSpeakersRespectTheViewersOwnChoice() {
+        val color = CueStyle(0, 3, color = Color.RED)
+        for (direction in CueDirection.entries) {
+            val place = CuePlacement(direction = direction)
+            val line = Cue("WWW", 0.seconds, 1.seconds, listOf(color), place)
+            layOut(line)
+            assertTrue(Color.RED in pixels())
+            layOut(line, style = SubtitleStyle(textColor = Color.YELLOW))
+            assertTrue(Color.YELLOW in pixels())
+            assertFalse(Color.RED in pixels())
+        }
+    }
+
+    @Test
     fun textGrowsWithTheStyleOfTheViewer() {
         layOut(cue("Here."), style = SubtitleStyle(scale = 2f))
         assertEquals(40f, assertNotNull(drawn()).height().toFloat(), absoluteTolerance = 1f)
@@ -236,6 +250,72 @@ class SubtitlePainterTest {
     }
 
     @Test
+    fun karaokeFillsFromTheLeftAndKeepsTheOutlineOffUntilSung() {
+        val outline = EngineCue.Edge(0.01f, Color.GREEN)
+        val shadow = EngineCue.Edge(0.025f, Color.BLUE)
+        val style = EngineCue.Appearance(0.18f, outline, shadow)
+        fun frame(progress: Float, edge: Boolean = true): IntArray {
+            val syllable = EngineCue.Syllable(0, 4, progress, Color.RED, edge)
+            layOut(line(style.copy(karaoke = listOf(syllable))))
+            return pixels()
+        }
+        val before = frame(0f, edge = false)
+        assertTrue(Color.RED in before)
+        assertFalse(Color.GREEN in before)
+        val halfway = frame(0.5f)
+        assertTrue(Color.GREEN in halfway)
+        assertTrue(Color.BLUE in halfway)
+        val red = halfway.indices.filter { halfway[it] == Color.RED }
+        val white = halfway.indices.filter { halfway[it] == Color.WHITE }
+        assertTrue(red.isNotEmpty() && white.isNotEmpty())
+        assertTrue(white.maxOf { it % 640 } < red.minOf { it % 640 })
+        val after = frame(1f)
+        assertFalse(Color.RED in after)
+        assertTrue(Color.WHITE in after)
+    }
+
+    @Test
+    fun karaokeContinuesOntoTheNextLineWithoutFillingBothAtOnce() {
+        val text = "WWWW\nWWWW"
+        val syllable = EngineCue.Syllable(0, text.length, 0.5f, Color.RED, true)
+        val style = EngineCue.Appearance(0.13f, null, null, karaoke = listOf(syllable))
+        val color = EngineCue.Style(0, text.length, 0, Color.WHITE)
+        val cue = EngineCue(0.seconds, 3.seconds, text, listOf(color), null, false, appearance = style)
+        layOut(Interpreter().cues(News.Cues(1, listOf(cue))).single())
+        val pixels = pixels()
+        val red = pixels.indices.filter { pixels[it] == Color.RED }
+        val white = pixels.indices.filter { pixels[it] == Color.WHITE }
+        assertTrue(red.isNotEmpty() && white.isNotEmpty())
+        assertTrue(white.last() < red.first())
+    }
+
+    @Test
+    fun aFilmCanFadeScaleAndTurnItsLetters() {
+        val style = EngineCue.Appearance(0.12f, null, null)
+        layOut(line(style))
+        val usual = assertNotNull(drawn())
+        layOut(line(style.copy(scaleX = 1.5f, scaleY = 0.75f)))
+        val stretched = assertNotNull(drawn())
+        assertTrue(stretched.width() > usual.width() && stretched.height() < usual.height())
+        layOut(line(style.copy(rotation = 90f)))
+        val turned = assertNotNull(drawn())
+        assertTrue(turned.height() > turned.width())
+        layOut(line(style.copy(opacity = 0.5f)))
+        assertNotNull(drawn())
+        assertTrue(pixels().maxOf { Color.alpha(it) } in 126..129)
+        layOut(line(style.copy(opacity = 0f)))
+        assertNull(drawn())
+        layOut(line(style.copy(opacity = 0f)), style = SubtitleStyle(textColor = Color.YELLOW))
+        assertTrue(Color.YELLOW in pixels())
+    }
+
+    private fun line(style: EngineCue.Appearance): Cue {
+        val color = EngineCue.Style(0, 4, 0, Color.WHITE)
+        val cue = EngineCue(0.seconds, 3.seconds, "WWWW", listOf(color), null, false, appearance = style)
+        return Interpreter().cues(News.Cues(1, listOf(cue))).single()
+    }
+
+    @Test
     fun imagesCoverThePicture() {
         val image = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
         layOut(Cue("", 0.seconds, 1.seconds, image = image), picture = RectF(100f, 0f, 540f, 360f))
@@ -255,6 +335,23 @@ class SubtitlePainterTest {
     }
 
     @Test
+    fun theSecondLanguageMakesRoomForAPictureAndMovesBack() {
+        val words = Cue("Where are you?", 0.seconds, 3.seconds, isSecond = true)
+        val picture = sign(left = 0.25, top = 0.75, width = 0.5, height = 0.25)
+        layOut(words)
+        val home = assertNotNull(drawn())
+        layOut(picture, words)
+        val together = assertNotNull(drawn())
+        assertTrue(together.top < 270, "the words are above the sign")
+        val pixels = pixels()
+        for (y in 270 until 360) {
+            assertTrue((160 until 480).all { x -> pixels[640 * y + x] == Color.WHITE }, "nothing covers row $y")
+        }
+        layOut(words)
+        assertEquals(home, drawn())
+    }
+
+    @Test
     fun aPictureFromTheEngineStaysInViewIfTheVideoIsCutOff() {
         val sign = sign(left = 0.25, top = 0.85, width = 0.5, height = 0.1)
         layOut(sign, picture = RectF(0f, -40f, 640f, 400f))
@@ -263,10 +360,32 @@ class SubtitlePainterTest {
         assertEquals(Rect(0, 0, 640, 360), drawn())
     }
 
-    private fun sign(left: Double, top: Double, width: Double, height: Double): Cue {
+    @Test
+    fun aSecondDiscSubtitleHasItsOwnPlaceAboveTheFirstInEitherOrder() {
+        val first = sign(0.25, 0.8, 0.5, 0.1)
+        val second = sign(0.25, 0.8, 0.5, 0.1, isSecond = true)
+        layOut(first, second)
+        val both = assertNotNull(drawn())
+        assertTrue(both.top < 270)
+        assertEquals(324, both.bottom)
+        val forward = pixels()
+        layOut(second, first)
+        assertTrue(pixels().contentEquals(forward))
+        layOut(second)
+        assertEquals(Rect(160, 288, 480, 324), drawn())
+        layOut(first, sign(0.25, 0.1, 0.5, 0.1, isSecond = true))
+        assertEquals(Rect(160, 36, 480, 324), drawn())
+        val atTop = sign(0.25, 0.0, 0.5, 0.1)
+        layOut(atTop, sign(0.25, 0.0, 0.5, 0.1, isSecond = true))
+        assertEquals(Rect(160, 0, 480, 72), drawn())
+        layOut(sign(0.0, 0.0, 1.0, 1.0), sign(0.0, 0.0, 1.0, 1.0, isSecond = true))
+        assertEquals(Rect(160, 0, 480, 360), drawn())
+    }
+
+    private fun sign(left: Double, top: Double, width: Double, height: Double, isSecond: Boolean = false): Cue {
         val pixels = News.Preview.Pixels(64, 8, ByteArray(4 * 64 * 8) { -1 })
         val picture = EngineCue.Picture(1, left, top, width, height, pixels)
-        val cue = EngineCue(0.seconds, 1.seconds, "", emptyList(), null, isSecond = false, picture = picture)
+        val cue = EngineCue(0.seconds, 1.seconds, "", emptyList(), null, isSecond = isSecond, picture = picture)
         return Interpreter().cues(News.Cues(1, listOf(cue))).single()
     }
 

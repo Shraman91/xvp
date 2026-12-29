@@ -108,11 +108,73 @@ pub fn position_captions(width: f64, height: f64, rows: &[f64]) -> Option<Vec<f6
     Some(placed.into_iter().flat_map(|b| b.origin).collect())
 }
 
+/// Closed captions in the pictures already read for playback.
+#[wasm_bindgen]
+pub struct FileCaptions {
+    codec: String,
+    config: Vec<u8>,
+    captions: captions::broadcast::FileCaptions,
+}
+
+#[wasm_bindgen]
+impl FileCaptions {
+    /// Begin a new video track, with its decoder configuration if available.
+    #[wasm_bindgen(constructor)]
+    pub fn new(codec: String, extra: &[u8]) -> Self {
+        Self {
+            codec,
+            config: extra.to_vec(),
+            captions: Default::default(),
+        }
+    }
+
+    /// Clear the decoder when returning to a key frame.
+    pub fn seek(&mut self) {
+        self.captions.seek();
+    }
+
+    /// A read before the new key frame failed. Keep its queued pictures.
+    pub fn skip_gap(&mut self, time: f64) {
+        self.captions.skip_gap(time);
+    }
+
+    /// Keep known screens when a new reader replaces unshown packets.
+    pub fn discard_pending(&mut self) {
+        self.captions.discard_pending();
+    }
+
+    /// Queue the captions of one encoded packet in decode order.
+    pub fn push(&mut self, time: f64, data: &[u8]) {
+        self.captions.push(&self.codec, &self.config, data, time);
+    }
+
+    /// Apply commands through a decoded picture, or all remaining commands at EOF.
+    pub fn advance(&mut self, through: f64) -> bool {
+        self.captions.advance(through)
+    }
+
+    /// Services that have produced text.
+    pub fn services(&self) -> Vec<String> {
+        self.captions
+            .services()
+            .iter()
+            .map(|s| s.instream_id())
+            .collect()
+    }
+
+    /// Copy the bounded history for one channel.
+    pub fn snapshot(&self, id: &str) -> Option<CaptionTimeline> {
+        let service = captions::broadcast::Service::parse(id)?;
+        Some(CaptionTimeline::from_cues(self.captions.cues(service)))
+    }
+}
+
 /// A sidecar document or a bounded window of demuxed text.
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct CaptionTimeline {
     cues: Vec<(Cue, Option<Appearance>)>,
+    page: Option<Box<captions::teletext::Decoder>>,
     script: Script,
     // Maximum end time through each sidecar cue. A backward scan can stop
     // as soon as the remaining prefix has expired, even with overlapping cues.
@@ -126,6 +188,25 @@ pub struct CaptionTimeline {
 impl CaptionTimeline {
     pub(crate) fn from_cues(cues: Vec<Cue>) -> Self {
         Self::from_events(cues.into_iter().map(|c| (c, None)).collect())
+    }
+
+    fn teletext(&mut self, data: &[u8], start: f64) -> bool {
+        let page = self.page.get_or_insert_default();
+        let closed = page.push(data, start);
+        let next = page.current(f64::INFINITY);
+        let open = self.cues.last().filter(|(cue, _)| cue.end == f64::INFINITY);
+        if closed.is_none() && open.map(|(cue, _)| cue) == next.as_ref() {
+            return false;
+        }
+        if let Some((cue, _)) = open {
+            self.bytes -= cue.text.len();
+            self.cues.pop();
+            self.last = None;
+        }
+        for cue in closed.into_iter().chain(next) {
+            self.add(cue, None);
+        }
+        true
     }
 
     fn from_events(mut cues: Vec<(Cue, Option<Appearance>)>) -> Self {
@@ -167,12 +248,20 @@ impl CaptionTimeline {
         }
     }
 
-    /// Style fields are packed RGBA, relative size, keypad alignment, flags
-    /// outline and shadow sizes with their colors, and optional anchor coordinates.
+    /// Only a visible animated event needs another tick between cue boundaries.
+    pub fn animated(&self) -> bool {
+        self.active
+            .iter()
+            .any(|&i| self.cues[i].1.as_ref().is_some_and(Appearance::animated))
+    }
+
+    /// RGBA, relative size, keypad alignment, flags, outline and shadow pairs,
+    /// optional anchor and, for animations, transform and active syllables.
     pub fn appearance(&self, index: usize) -> Option<Vec<f64>> {
-        let style = self.cues[*self.active.iter().rev().nth(index)?]
-            .1
-            .as_ref()?;
+        let (cue, source) = &self.cues[*self.active.iter().rev().nth(index)?];
+        let source = source.as_ref()?;
+        let frame = source.frame(self.last? - cue.start, cue.end - cue.start);
+        let style = frame.as_ref().map_or(source, |f| &f.style);
         let mut values = vec![
             f64::from(style.rgba),
             style.size,
@@ -185,6 +274,21 @@ impl CaptionTimeline {
         }
         if let Some(position) = style.position {
             values.extend(position);
+        }
+        if let Some(frame) = frame {
+            values.resize(10, f64::NAN);
+            values.push(frame.opacity);
+            values.extend(frame.scale);
+            values.extend([frame.rotation, f64::from(source.rgba)]);
+            for part in frame.karaoke {
+                values.extend([
+                    f64::from(part.start),
+                    f64::from(part.end),
+                    part.progress,
+                    f64::from(part.secondary),
+                    f64::from(part.outline),
+                ]);
+            }
         }
         Some(values)
     }
@@ -200,6 +304,9 @@ impl CaptionTimeline {
 
     /// Add a sample of a text track.
     pub fn push(&mut self, start: f64, duration: f64, codec: &str, data: &[u8], lines: u8) -> bool {
+        if codec == "dvb_teletext" {
+            return self.teletext(data, start);
+        }
         let end = start + duration;
         if !start.is_finite() || !end.is_finite() || end <= start {
             return false;
@@ -225,12 +332,16 @@ impl CaptionTimeline {
             return false;
         };
         cue.placement = placement.or(cue.placement);
+        self.add(cue, appearance)
+    }
+
+    fn add(&mut self, cue: Cue, appearance: Option<Appearance>) -> bool {
         if self.cues.len() >= 2048 || self.bytes + cue.text.len() > 2 * 1024 * 1024 {
             return false;
         }
         self.ends.clear();
         self.bytes += cue.text.len();
-        let index = self.cues.partition_point(|(cue, _)| cue.start <= start);
+        let index = self.cues.partition_point(|(old, _)| old.start <= cue.start);
         self.cues.insert(index, (cue, appearance));
         self.last = None;
         true
@@ -260,6 +371,7 @@ impl CaptionTimeline {
             .last
             .is_some_and(|last| time >= last && time < self.next)
         {
+            self.last = Some(time);
             return false;
         }
         let stop = self.cues.partition_point(|(cue, _)| cue.start <= time);
@@ -301,6 +413,48 @@ impl CaptionTimeline {
                 .text
                 .clone(),
         )
+    }
+
+    /// Whether any cue carries an image in place of text.
+    pub fn has_pictures(&self) -> bool {
+        self.cues.iter().any(|(cue, _)| cue.picture.is_some())
+    }
+
+    /// The compressed PNG of a visible IMSC cue, for the browser to decode.
+    pub fn picture(&self, index: usize) -> Option<Vec<u8>> {
+        let cue = &self.cues[*self.active.iter().rev().nth(index)?].0;
+        Some(cue.picture.as_ref()?.png()?.to_vec())
+    }
+
+    /// Fractions of the video followed by the pixel dimensions of the image.
+    pub fn picture_place(&self, index: usize) -> Option<Vec<f64>> {
+        let cue = &self.cues[*self.active.iter().rev().nth(index)?].0;
+        let picture = cue.picture.as_ref()?;
+        let place = picture.place;
+        Some(vec![
+            place.left,
+            place.top,
+            place.width,
+            place.height,
+            f64::from(picture.width),
+            f64::from(picture.height),
+        ])
+    }
+
+    /// Whether a sidecar has authored appearance, including cues outside the current time.
+    pub fn has_styles(&self) -> bool {
+        self.cues.iter().any(|entry| entry.1.is_some())
+    }
+
+    /// RGBA per decoration run, or zero to inherit the viewer's foreground.
+    pub fn colors(&self, index: usize) -> Option<Vec<u32>> {
+        let cue = &self.cues[*self.active.iter().rev().nth(index)?].0;
+        cue.styles.iter().any(|s| s.color.is_some()).then(|| {
+            cue.styles
+                .iter()
+                .map(|s| s.color.map_or(0, |c| c << 8 | 255))
+                .collect()
+        })
     }
 
     /// UTF-16 start, end and decoration bits for each styled range.
@@ -369,6 +523,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_captions_wait_for_earlier_b_pictures_and_flush_at_eof() {
+        let mut file = FileCaptions::new("mpeg2video".into(), &[]);
+        let erase = b"\0\0\x01\xb2GA94\x03\x41\xff\xfc\x94\x2c\xff";
+        let paint = b"\0\0\x01\xb2GA94\x03\x42\xff\xfc\x94\x29\xfc\xc8\xe9\xff";
+        file.push(0.100, erase);
+        file.push(0.033, paint);
+        assert!(file.services().is_empty());
+        assert!(file.advance(0.033));
+        assert_eq!(file.services(), ["CC1"]);
+        let mut visible = file.snapshot("CC1").unwrap();
+        visible.update(0.033);
+        assert_eq!(visible.text(0).as_deref(), Some("Hi"));
+        assert_eq!(visible.layout(0).unwrap()[..2], [0.033, f64::INFINITY]);
+        assert!(file.advance(f64::INFINITY));
+        let mut shown = file.snapshot("CC1").unwrap();
+        shown.update(0.099);
+        assert_eq!(shown.layout(0).unwrap()[..2], [0.033, 0.100]);
+        shown.update(0.100);
+        assert_eq!(shown.count(), 0);
+        file.push(1., paint);
+        file.discard_pending();
+        assert!(!file.advance(f64::INFINITY));
+        file.seek();
+        assert_eq!(file.services(), ["CC1"]);
+        assert!(file.snapshot("CC0").is_none());
+    }
+
+    #[test]
+    fn zero_duration_teletext_keeps_the_current_page_until_the_next_header() {
+        let mut pages = CaptionTimeline::embedded();
+        let data = include_bytes!("../../../testdata/Teletext.ts");
+        let mut packets = data
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter(|packet| packet[..3] == [0x47, 0x41, 1])
+            .map(|packet| &packet[13 + usize::from(packet[12])..]);
+        let header = packets.next().unwrap();
+        let row = packets.next().unwrap();
+        assert!(!pages.push(0.5, 0., "dvb_teletext", header, 0));
+        assert!(pages.push(0.54, 0., "dvb_teletext", row, 0));
+        assert!(!pages.push(0.6, 0., "dvb_teletext", row, 0));
+        pages.update(1.);
+        assert_eq!(pages.text(0).as_deref(), Some("Hi"));
+        assert_eq!(pages.layout(0).unwrap()[..2], [0.5, f64::INFINITY]);
+        assert!(pages.push(2., 0., "dvb_teletext", header, 0));
+        pages.update(2.);
+        assert_eq!(pages.count(), 0);
+        pages.update(1.);
+        assert_eq!(pages.layout(0).unwrap()[..2], [0.5, 2.]);
+        pages.discard_before(2.);
+        assert_eq!(pages.bytes, 0);
+    }
+
+    #[test]
     fn geometry_is_bounded_and_preserves_fixed_dialogue() {
         let data = [12., 36., 20., 10., 0., 10., 35., 20., 10., 1.];
         assert_eq!(
@@ -403,11 +612,45 @@ mod tests {
     }
 
     #[test]
+    fn only_a_visible_image_lends_its_bytes() {
+        let doc = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:s="http://www.w3.org/ns/ttml#styling" s:extent="4px 4px"><head><layout>
+            <region xml:id="r" s:origin="1px 2px" s:extent="1px 1px"/>
+            </layout></head><body><div region="r" begin="1s" end="3s">
+            <image type="image/png" s:extent="1px 1px" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="/>
+            </div></body></tt>"#;
+        let mut track = CaptionTimeline::parse(doc, None).unwrap();
+        assert!(track.has_pictures());
+        assert!(track.picture(0).is_none());
+        assert!(track.update(1.));
+        assert!(track.picture(0).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(
+            track.picture_place(0).unwrap(),
+            [0.25, 0.5, 0.25, 0.25, 1., 1.]
+        );
+        assert!(track.update(3.));
+        assert!(track.picture(0).is_none());
+    }
+
+    #[test]
+    fn colors_follow_utf16_runs_and_authored_styles_are_known_before_playback() {
+        let mut track = CaptionTimeline::parse(
+            "WEBVTT\n\n00:01.000 --> 00:03.000\n<c.red>山</c><b>B</b>\n",
+            None,
+        )
+        .unwrap();
+        assert!(!track.has_styles());
+        assert!(track.update(1.));
+        assert_eq!(track.colors(0), Some(vec![0xff0000ff, 0]));
+        assert_eq!(track.colors(1), None);
+    }
+
+    #[test]
     fn styles_follow_the_correct_event_after_seek_ordering_and_eviction() {
         let header = "[V4+ Styles]\nFormat: Name, Fontname, Bold\nStyle: Main,Title,-1\n[Events]\n";
         let mut track = CaptionTimeline::parse(&format!(
             "{header}Dialogue: 0,0:00:02.00,0:00:05.00,Main,,0,0,0,,Later\nDialogue: 0,0:00:00.00,0:00:04.00,Missing,,0,0,0,,Earlier"
         ), None).unwrap();
+        assert!(track.has_styles());
         assert!(track.update(3.));
         assert_eq!(track.family(0), None);
         assert_eq!(track.family(1).as_deref(), Some("Title"));
@@ -422,6 +665,28 @@ mod tests {
         assert!(packets.update(2.));
         assert_eq!(packets.family(0).as_deref(), Some("Title"));
         assert_eq!(packets.appearance(0).unwrap()[3], 1.);
+    }
+
+    #[test]
+    fn sample_active_ass_effects_without_changing_cue_boundaries() {
+        let mut packets = CaptionTimeline::embedded();
+        packets.script_header(include_bytes!("../../../testdata/Styled.ass"));
+        assert!(packets.push(1., 3., "ass", br"0,0,Default,,0,0,0,,{\move(100,30,500,30,0,2000)\fad(1000,500)\t(0,2000,\fscx140\frz20)\kf100}Yel{\ko50}low", 0));
+        assert!(packets.update(1.));
+        assert!(packets.animated());
+        assert!(!packets.update(1.5));
+        assert_eq!(packets.next(), 4.);
+        let at = packets.appearance(0).unwrap();
+        assert_eq!(&at[8..14], &[200. / 640., 30. / 360., 0.5, 1.1, 1., 5.]);
+        assert_eq!(&at[15..18], &[0., 3., 0.5]);
+        assert_eq!(&at[20..23], &[3., 6., 0.]);
+        assert_eq!(at[24], 0.);
+        assert!(!packets.update(2.5));
+        assert_eq!(packets.appearance(0).unwrap()[17], 1.);
+        assert!(!packets.update(1.5));
+        assert_eq!(packets.appearance(0).unwrap(), at);
+        assert!(packets.update(4.));
+        assert!(!packets.animated());
     }
 
     #[test]

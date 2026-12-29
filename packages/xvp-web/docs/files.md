@@ -257,9 +257,38 @@ player.subtitles.setStyle({ size: 24, announce: true })
 
 `skip(seconds)` accepts negative jumps. `seek(player.duration / 2)` seeks halfway through a file.
 Audio changes restart decoding at the current position and retain play or pause intent.
-Selecting an embedded subtitle opens an independent, paced reader. A seek reads up to
-15 seconds of preceding data, so an unusually long cue may be missed after seeking.
-Use `subtitles.select(null)` to turn it off.
+Selecting a separate subtitle track in the file opens an independent reader.
+This includes the CC1 channel of QuickTime closed-caption tracks (`c608`) and
+the first subtitle page in a DVB teletext track.
+For CC1, a seek replays the commands in that track from the start. Other
+tracks read up to 15 seconds of preceding data, so a seek can miss an
+unusually long cue.
+
+When WebCodecs plays a recording with CEA-608 or CEA-708 in the AVC, HEVC or MPEG-2
+video, the subtitle list grows as services show text. Select one by its identifier,
+for example `subtitles.selectService('CC1')`. The player reads the captions from
+the same video packets, in presentation order. With a service selected, a
+seek outside the recent history scans the missing compressed packets for
+earlier caption commands. Playback can resume before the scan finishes.
+If captions are off, that scan waits until you select a service, even
+while paused. A long backward seek may read from the start of the file.
+Switching video angles
+clears services from the previous angle. Switching to software video decoding
+also clears them, since that decoder does not discover services.
+
+For two languages, select a subtitle track or load a subtitle file. Then pass an index
+from `subtitles.availableSecond` to `subtitles.selectSecond(index)`. When
+`subtitles.canLoadSecond` is true, `subtitles.loadSecond(document)` adds a second
+language from a file. You can pair two tracks in a recording, a track and a file
+in either order, or two files. For HLS and DASH, pair two subtitle renditions, two
+CEA services from the video, or one of each in either order.
+
+The two languages share a delay. The second appears above ordinary dialogue in
+smaller type. Its cues have `secondary: true`. Screen readers announce only the
+first language. Use `subtitles.selectSecond(null)` to clear the second language,
+`subtitles.select(null)` to clear a primary track or `subtitles.load(null)` to
+clear a primary file.
+
 Captions take a `size` in pixels, or any CSS length. With `container-type: inline-size` on
 an element around the player, `clamp(15px, 2.5cqw, 42px)` lets them grow with it.
 
@@ -285,7 +314,9 @@ the software decoder independently of the video decoder. The player places
 each image relative to the fitted picture. A later display or clear event
 replaces the preceding image. Subtitle delay and hiding affect both the
 image and any text sidecar. Plain dialogue moves above images in the lower
-half of the viewport when space permits. Authored WebVTT positions can
+half of the viewport when space permits. With two image tracks, the player
+moves the second above the first if they would overlap, reducing their size
+when needed. Authored WebVTT positions can
 still overlap the bitmap. Only text appears in `playback.activeCues` or
 screen-reader announcements. Use a transcript or text track for accessibility.
 
@@ -294,7 +325,7 @@ An event accepts up to 32 rectangles and 8 MiB of decoded data. The queue
 holds at most 64 events and 32 MiB. Check `playback.subtitleError` on
 unreadable tracks, then select another track or disable it. Missing canvas
 dimensions, incomplete state after a seek, palette updates in isolation,
-rotated video, external image files and disc menus are outside this profile.
+rotated video and disc menus are outside this profile.
 
 ### Streaming subtitles
 
@@ -313,7 +344,7 @@ who reads `zh-CN` may not read `zh-TW`. `preferred(languages, true)` finds the o
 everybody should read, such as the words of an alien. The [finished player](xvp-player.md)
 shows that one by itself.
 
-- HLS reads clear WebVTT playlists and a text-only subset of [fragmented
+- HLS reads clear WebVTT playlists and a subset of [fragmented
   IMSC1](https://developer.apple.com/streaming/hls-authoring-specification-for-apple-devices.html)
   in the master's `SUBTITLES` groups. Use an `EXT-X-MAP` initialization
   section for `stpp` samples, with TTML cues on the media timeline.
@@ -322,8 +353,9 @@ shows that one by itself.
   supply the actual clock. Subtitle playlists may have independent sequence
   numbers. Live playlists need matching presentation edges on first join.
   Use complete segments. Text parts and encrypted text are unsupported.
-- For HLS [closed-caption groups](https://www.rfc-editor.org/rfc/rfc8216#section-4.3.4.1),
-  select a `cea608` (CC1–CC4) or `cea708` (SERVICE1–SERVICE63) track by
+- HLS [closed-caption groups](https://www.rfc-editor.org/rfc/rfc8216#section-4.3.4.1)
+  and DASH `Accessibility` declarations on the video adaptation can advertise
+  caption services. Select a `cea608` (CC1–CC4) or `cea708` (SERVICE1–SERVICE63) track by
   index or call `player.subtitles.selectService('SERVICE1')` after opening the stream.
   Read `track.instreamId` in `player.subtitles.list` for the exact advertised ID.
   Use `player.subtitles.selectService(null)` to turn the selection off. A missing
@@ -332,8 +364,9 @@ shows that one by itself.
   Rust reads registered GA94 messages from clear AVC or HEVC video
   in mapped fragmented MP4, including compatible TS remux output. The
   player can switch services while paused without another video request.
-  The overlay renders horizontal plain text. It omits broadcast styling,
-  exact placement, delay effects and multibyte P16 glyphs.
+  The overlay positions CEA-608 text by row and column. CEA-708 appears
+  as horizontal dialogue. Broadcast styling, 708 window placement, delay
+  effects and multibyte P16 glyphs are outside this subset.
 
   Extraction requires one video track with fragment-relative offsets,
   one media data box per fragment, at most 2 MiB of initialization data
@@ -344,11 +377,12 @@ shows that one by itself.
   before the first fetched segment. A discontinuity resets the decoders.
 
 - DASH supports standalone WebVTT and media-time TTML documents, segmented
-  text and single-track fragmented MP4 with `wvtt` or text-only `stpp`.
-  The MP4 subset requires an initialization segment, contiguous sample data
-  and fragment-relative addressing. Image subtitles, edit lists and
-  encrypted text are unsupported. A live MPD can add a rendition on reload.
-- The reader uses the source's request policy and keeps the current segment,
+  text and single-track fragmented MP4 with `wvtt` or `stpp`. Both DASH and
+  HLS can carry IMSC text and embedded PNG images in `stpp`. The MP4 subset
+  requires an initialization segment, contiguous sample data and
+  fragment-relative addressing. Edit lists and encrypted text are unsupported.
+  A live MPD can add a rendition on reload.
+- Each selected rendition uses the source's request policy and keeps the current segment,
   at most one segment ahead and one initialization section. Each segment
   plus initialization data is limited to 2 MiB. Switching languages or
   turning text off cancels the old requests. A failed subtitle request
@@ -358,8 +392,8 @@ shows that one by itself.
 
 These controls apply to manifests processed by XVP through Media Source.
 The native HLS fallback leaves rendition handling to the browser.
-In-band broadcast extraction requires an advertised HLS service.
-It is unavailable for DASH and standalone files.
+For streams, XVP reads only services advertised in the manifest. For recordings
+played through WebCodecs, XVP discovers them during playback.
 
 ### External subtitles
 
@@ -375,17 +409,20 @@ For any source, call `subtitles.load(document)` with a text file of up to 2 MiB 
 ASS, SSA and TTML, and the older MicroDVD, SubViewer, SAMI, Scenarist (SCC), MPL2, VPlayer,
 JacoSub, MPSub, AQTitle, PowerDivX, Phoenix, DVDSubtitle, DKS, RealText and SBV formats.
 Pass bytes instead of text when the encoding is unknown. XVP uses the byte order mark, then
-tries UTF-8, then the code page of the browser language. A second argument names the encoding.
+tries UTF-8, then the code page of the supplied language or the browser language.
+The second argument names the encoding. The third gives the language for decoding
+and speech. `loadSecond` accepts the same arguments for text.
 Use `subtitles.load(null)` to clear it. Positive delays show subtitles later.
 Rust turns supported emphasis into bounded ranges over plain text. The overlay
-renders bold, italic, underline and strike-through, including simple ASS
-overrides. It treats text as plain text and preserves the text after the
-first 64 styled ranges in a cue.
+renders bold, italic, underline, strike-through and speaker colors.
+An explicit `color` in `setStyle()` overrides speaker colors. Set `edge` to
+`'shadow'` or `'outline'` to help text stand out. The renderer preserves plain
+text after the first 64 styled ranges in a cue.
 
-To honor static ASS and SSA styles, enable `authored`. To allow the browser
+To honor ASS and SSA styles and animation, enable `authored`. To allow the browser
 to load fonts from a selected Matroska ASS or SSA track, also enable
 `embeddedFonts`. Only enable fonts for trusted media you have permission to
-use. Both options default to false and persist across sources.
+use. Both options default to false in the SDK and persist across sources. The player element enables `authored` by default.
 
 ```ts
 player.subtitles.setStyle({ authored: true, embeddedFonts: true })
@@ -396,7 +433,11 @@ player.subtitles.setStyle({})
 
 The overlay reads named styles, primary color, emphasis, size and keypad
 alignment. It handles leading `\pos`, `\an`, `\fs`, `\fn`, `\c` and `\1c`
-overrides. Inspect `playback.activeCues[i].appearance` for the requested
+overrides, outlines, shadows and opacity. Movement (`\move`), fades (`\fad` and
+`\fade`), style transitions (`\t`), horizontal and vertical scale and rotation
+follow the media clock. Karaoke (`\k`, `\K`, `\kf` and `\ko`) fills the syllables
+in time with the line. Explicit sign positions remain when
+you turn off `authored`. Inspect `playback.activeCues[i].appearance` for the requested
 family and whether an attachment matched. The family is untrusted metadata.
 The player uses generated CSS names, never downloads a font by name and
 keeps sidecars separate from attachments. Missing or rejected fonts use
@@ -405,8 +446,8 @@ the host fallback. Track changes and shutdown release registered faces.
 The worker accepts a script header up to 256 KiB and at most four single-face
 TrueType or OpenType attachments up to 2 MiB each and 4 MiB total. Matching
 uses Windows Unicode family records and one face per family. Font collections,
-embedded sidecar data, exact script margins, outlines, complex positioning,
-karaoke and animations are outside this subset.
+embedded sidecar data, exact script margins, vector drawings and 3D rotations
+are outside this subset.
 
 [TTML](https://www.w3.org/TR/ttml2/#timing) supports parallel
 media timing on `body`, nested `div`, `p` and `span`. Set `begin`, `end`
@@ -439,7 +480,7 @@ It rejects missing, duplicate and circular style definitions.
 
 For horizontal text, define up to 128 named regions in `head/layout`.
 Give each `region` an `xml:id` and set `tts:origin` and `tts:extent` in
-percentages, either inline or through named styles. For example, a region
+percentages, cells, or pixels with a pixel extent on the root, either inline or through named styles. For example, a region
 with origin `10% 12%` and extent `70% 20%` starts one tenth of the way
 across the fitted video and spans 70% of its width. Select it with
 `region` on `body`, `div` or `p`. A nearer selection overrides its parent.
@@ -452,7 +493,12 @@ Paragraph alignment overrides the region default. Collision handling can
 move boxes. Missing regions, unsupported units, vertical writing modes and
 rectangles outside the picture fall back to ordinary dialogue. Text can
 grow beyond the requested height. Fixed clipping, per-span regions, region
-timing, padding, animation, overlines and images remain outside this subset.
+timing, padding, animation and overlines remain outside this subset.
+
+For image-only IMSC subtitles, supply a PNG in a timed region as embedded data
+or as an MP4 subsample in an `stpp` track. The browser decodes the PNG at
+its original size and scales it to the region on the fitted picture. A broken
+image does not stop the next one. XVP fetches no images named by a URL.
 
 Timed spans split a paragraph into at most 64 intervals. Each paragraph
 allows 16 KiB of text. Limits on XML nodes, nesting, processing work and
@@ -482,7 +528,7 @@ The parser accepts up to 128 regions with IDs up to 128 bytes and limits
 each region to 32 lines. `cue.region` exposes the group index, line count
 and overflow direction for custom renderers.
 
-Rotated or zoomed subtitle coordinates and ASS animation are outside this text renderer.
+The text overlay stays upright when you rotate or zoom the video.
 
 For custom rendering use
 `subtitles.setStyle({ hidden: true })` and read `playback.activeCues`. The time interval

@@ -173,7 +173,7 @@ impl Message<'_> {
             }
             Self::News { news, number } => news_of(to, item, news, number),
             Self::Offer(it, scripts) => {
-                start(5);
+                start(if it.two_subtitles { 30 } else { 5 });
                 offer(to, it, scripts);
             }
             Self::Cues {
@@ -187,7 +187,32 @@ impl Message<'_> {
                 let all: Vec<_> = first.chain(second).collect();
                 to.list(all.into_iter(), |to, (it, is_second)| {
                     cue(to, it, drawn);
-                    to.flag(is_second);
+                    to.byte(u8::from(is_second) | (u8::from(it.appearance.is_some()) << 1));
+                    if let Some(style) = &it.appearance {
+                        to.byte(style.flags);
+                        to.int(style.rgba.rotate_right(8) as i32);
+                        to.text(style.family.as_deref().unwrap_or_default());
+                        to.real(style.size);
+                        for edge in [style.outline, style.shadow] {
+                            to.maybe(edge, |to, (width, color)| {
+                                to.real(width);
+                                to.int(color.rotate_right(8) as i32);
+                            });
+                        }
+                        to.maybe(style.sampled(), |to, frame| {
+                            to.real(frame.opacity);
+                            to.real(frame.scale[0]);
+                            to.real(frame.scale[1]);
+                            to.real(frame.rotation);
+                            to.list(frame.karaoke.iter(), |to, part| {
+                                to.int(part.start.into());
+                                to.int(part.end.into());
+                                to.real(part.progress);
+                                to.int(part.secondary.rotate_right(8) as i32);
+                                to.flag(part.outline);
+                            });
+                        });
+                    }
                 });
             }
             Self::Preview { number, picture } => {
@@ -434,6 +459,13 @@ fn news_of(to: &mut Writer, item: u32, news: &News, number: u32) {
                 to.text(&chapter.title);
             });
         }
+        News::Font(font) => {
+            start(31);
+            let bytes = font.bytes().unwrap_or_default();
+            let family = xvp_core::captions::ass::font_family(bytes);
+            to.text(family.as_deref().unwrap_or_default());
+            to.bytes(if family.is_some() { bytes } else { &[] });
+        }
         News::Cover(image) => {
             start(11);
             to.bytes(image.bytes().unwrap_or_default());
@@ -448,8 +480,12 @@ fn news_of(to: &mut Writer, item: u32, news: &News, number: u32) {
             failure(to, error);
         }
         // Whoever hears of these has more to say, and does that with a message of its own.
-        News::Offer(_) | News::Cues(_) | News::Preview(_) | News::Second(_) | News::Declined(_) => {
-        }
+        News::Offer(_)
+        | News::Cues(_)
+        | News::SecondCues(_)
+        | News::Preview(_)
+        | News::Second(_)
+        | News::Declined(_) => {}
     }
 }
 
@@ -520,7 +556,11 @@ fn cue(to: &mut Writer, cue: &Cue, drawn: &Drawn) {
     to.list(cue.styles.iter(), |to, style| {
         to.int(style.start.into());
         to.int(style.end.into());
-        to.byte(style.flags);
+        to.byte(style.flags | (u8::from(style.color.is_some()) << 7));
+        if let Some(rgb) = style.color {
+            let opacity = cue.appearance.as_ref().map_or(255, |line| line.rgba & 255);
+            to.int(((opacity << 24) | rgb) as i32);
+        }
     });
     to.maybe(cue.placement.as_ref(), |to, place| {
         to.real(place.x);
@@ -551,11 +591,17 @@ fn cue(to: &mut Writer, cue: &Cue, drawn: &Drawn) {
         for part in [place.left, place.top, place.width, place.height] {
             to.real(part);
         }
-        to.maybe(is_new.then_some(picture), |to, picture| {
+        if !is_new {
+            to.byte(0);
+        } else if let Some(png) = picture.png() {
+            to.byte(2);
+            to.bytes(png);
+        } else {
+            to.byte(1);
             to.number(picture.width);
             to.number(picture.height);
             to.bytes(&picture.pixels());
-        });
+        }
     });
 }
 

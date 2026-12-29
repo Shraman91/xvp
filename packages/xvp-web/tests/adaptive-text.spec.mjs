@@ -163,6 +163,18 @@ function serveMedia(routes, dir) {
         ),
     )
   }
+  serve(
+    '/languages.m3u8',
+    hls,
+    master
+      .replace('CODECS="', 'CODECS="wvtt,stpp.ttml.im1t,')
+      .replace(
+        '#EXT-X-STREAM-INF:',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subtitles/en.m3u8"\n' +
+          '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="French",LANGUAGE="fr",URI="subtitles/fr.m3u8"\n' +
+          '#EXT-X-STREAM-INF:SUBTITLES="subs",',
+      ),
+  )
   addMaster('/master.m3u8', 'wvtt', 'en', 'English')
   addMaster('/imsc.m3u8', 'stpp.ttml.im1t', 'fr', 'Français')
   serve(
@@ -347,6 +359,298 @@ async function cues(page, ...lines) {
     .toEqual(lines.sort())
 }
 
+test('DVB teletext shows and clears a page across seeks', async ({ page }) => {
+  await page.goto('/')
+  const host = page.locator('xvp-player')
+  await page.locator('#file').setInputFiles('testdata/Teletext.ts')
+  await expect(page.locator('#name')).toHaveText('Teletext.ts')
+  await expect
+    .poll(() => host.evaluate(({ player }) => player?.subtitles.list.map((t) => t.codec) ?? []))
+    .toContain('dvb_teletext')
+  await move(page, 0.8)
+  await host.evaluate(({ player: { subtitles } }) => subtitles.select(subtitles.list[0].index))
+  await cues(page, 'Hi')
+  await move(page, 2.2)
+  await cues(page)
+  await move(page, 1)
+  await cues(page, 'Hi')
+})
+
+for (const codec of ['avc1', 'avc3']) {
+  test('QuickTime c608 with ' + codec + ' applies pairs and timed erases', async ({ page }) => {
+    // avc1 uses the file reader. avc3 goes through FFmpeg and returns A/53 triplets.
+    const buffer = readFileSync('testdata/Line21.mp4')
+    buffer.write(codec, buffer.indexOf('avc1', buffer.indexOf('stsd')))
+    await page.goto('/')
+    await page.locator('#file').setInputFiles({ name: 'closed.mp4', mimeType: 'video/mp4', buffer })
+    await expect(page.locator('#name')).toHaveText('closed.mp4')
+    await expect
+      .poll(() =>
+        page
+          .locator('xvp-player')
+          .evaluate(({ player }) => player?.subtitles.list.map((t) => t.codec) ?? []),
+      )
+      .toContain('eia_608')
+    await move(page, 0.8)
+    const host = page.locator('xvp-player')
+    await host.evaluate(({ player: { subtitles } }) => {
+      subtitles.select(subtitles.list.find((t) => t.codec === 'eia_608').index)
+    })
+    await cues(page, 'Hi')
+    await move(page, 2.4)
+    await cues(page)
+    await move(page, 1)
+    await cues(page, 'Hi')
+  })
+}
+
+test('a long empty c608 sample holds the screen until the next command', async ({ page }) => {
+  // Stretch the video tenfold. Keep the first two seconds of CC1, insert
+  // a 24-second padding pair, then play the original erase at 26 seconds.
+  const source = readFileSync('testdata/Line21.mp4')
+  const erase = source.lastIndexOf('cdat') - 4
+  const buffer = Buffer.concat([source, source.subarray(erase, erase + 10)])
+  buffer.writeUInt32BE(100000, source.indexOf('mvhd') + 16)
+  buffer.writeUInt32BE(1280, source.indexOf('mdhd') + 16)
+  buffer.writeUInt32BE(30000000, source.lastIndexOf('mdhd') + 20)
+  buffer.writeUInt32BE(24000000, source.lastIndexOf('stts') + 24)
+  buffer.writeUInt32BE(4000000, source.lastIndexOf('stts') + 32)
+  buffer.writeUInt32BE(10, source.lastIndexOf('stsz') + 24)
+  buffer.writeUInt32BE(source.length, source.lastIndexOf('stco') + 20)
+  buffer.writeUInt16BE(0x8080, erase + 8)
+  const size = source.indexOf('mdat') - 4
+  buffer.writeUInt32BE(buffer.length - size, size)
+  await page.goto('/')
+  await page.locator('#file').setInputFiles({ name: 'quiet.mp4', mimeType: 'video/mp4', buffer })
+  await expect(page.locator('#name')).toHaveText('quiet.mp4')
+  const host = page.locator('xvp-player')
+  await expect
+    .poll(() => host.evaluate(({ player }) => player?.subtitles.list.map((t) => t.codec) ?? []))
+    .toContain('eia_608')
+  await move(page, 27)
+  await host.evaluate(({ player: { subtitles } }) =>
+    subtitles.select(subtitles.list.find((t) => t.codec === 'eia_608').index),
+  )
+  await cues(page)
+  await move(page, 21)
+  await cues(page, 'Hi')
+  await move(page, 27)
+  await cues(page)
+})
+
+test('a cold seek recovers both screens across a long silent recording', async ({
+  page,
+  media,
+}, info) => {
+  const dir = info.outputPath()
+  serveCaptions(media.routes, dir)
+  const parts = [0, ...Array(18).fill(2), 1].map(
+    (n) => 'file file:captions' + n + '.ts\nduration 2\n',
+  )
+  const name = 'quiet.mp4'
+  execFileSync(
+    'ffmpeg',
+    [
+      '-v',
+      'error',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-protocol_whitelist',
+      'file,pipe',
+      '-i',
+      'pipe:0',
+      '-map',
+      '0:v:0',
+      '-c',
+      'copy',
+      '-movflags',
+      'faststart',
+      name,
+    ],
+    { cwd: dir, input: parts.join('') },
+  )
+  await page.locator('#file').setInputFiles(resolve(dir, name))
+  await expect(page.locator('#name')).toHaveText(name)
+  await move(page, 0.8)
+  const host = page.locator('xvp-player')
+  await expect.poll(() => host.evaluate(({ player }) => player.subtitles.list.length)).toBe(2)
+  const enable = () =>
+    host.evaluate(({ player: { subtitles } }) => {
+      subtitles.selectService('CC1')
+      subtitles.selectSecond(subtitles.list.find((track) => track.instreamId === 'SERVICE1').index)
+    })
+  await enable()
+  await cues(page, 'Hello', 'Bonjour')
+  await host.evaluate(
+    ({ player }) =>
+      new Promise((done) => {
+        player.subtitles.select(null)
+        const stop = player.on('seeked', () => {
+          stop()
+          done()
+        })
+        player.seek(25)
+      }),
+  )
+  await cues(page)
+  await enable()
+  await cues(page, 'Hello', 'Bonjour')
+  await move(page, 39.8)
+  await cues(page, 'Roll')
+  await move(page, 26)
+  await cues(page, 'Hello', 'Bonjour')
+  await move(page, 39.2)
+  await cues(page)
+  await move(page, 8)
+  await cues(page, 'Hello', 'Bonjour')
+  await move(page, 39.8)
+  await cues(page, 'Roll')
+})
+
+for (const extension of ['mp4', 'ts']) {
+  test(
+    extension.toUpperCase() + ' recording discovers 608 and 708 services with no manifest',
+    async ({ page, media }, info) => {
+      const dir = info.outputPath()
+      serveCaptions(media.routes, dir, 1, true)
+      const transport = Buffer.concat(
+        [0, 1, 2].map((n) => readFileSync(resolve(dir, 'captions' + n + '.ts'))),
+      )
+      const name = 'broadcast.' + extension
+      if (extension === 'mp4') {
+        execFileSync(
+          'ffmpeg',
+          [
+            '-v',
+            'error',
+            '-i',
+            'pipe:0',
+            '-map',
+            '0:v:0',
+            '-map',
+            '0:a:0',
+            '-map',
+            '0:a:0',
+            '-map',
+            '0:v:0',
+            '-c',
+            'copy',
+            '-bsf:v:1',
+            'filter_units=remove_types=6',
+            '-movflags',
+            'faststart',
+            name,
+          ],
+          { cwd: dir, input: transport },
+        )
+      }
+      await page
+        .locator('#file')
+        .setInputFiles(
+          extension === 'mp4'
+            ? resolve(dir, name)
+            : { name, mimeType: 'video/mp2t', buffer: transport },
+        )
+      await expect(page.locator('#name')).toHaveText(name)
+      await move(page, 0.8)
+      const host = page.locator('xvp-player')
+      const services = () =>
+        host.evaluate(({ player }) => player.subtitles.list.map((track) => track.instreamId).sort())
+      await expect.poll(services).toEqual(['CC1', 'CC4', 'SERVICE1', 'SERVICE63'])
+      await host.evaluate(({ player: { subtitles } }) => {
+        subtitles.selectService('CC1')
+        subtitles.selectSecond(
+          subtitles.list.find((track) => track.instreamId === 'SERVICE1').index,
+        )
+      })
+      await cues(page, 'Hello', 'Bonjour')
+      await page.locator('#play').press('c')
+      await cues(page)
+      await page.locator('#play').press('c')
+      await cues(page, 'Hello', 'Bonjour')
+      await move(page, 2.2)
+      await cues(page, 'Hello', 'Bonjour')
+      if (extension === 'mp4') {
+        await host.evaluate(({ player: { tracks } }) =>
+          tracks.select('audio', tracks.list.filter((t) => t.kind === 'audio')[1].index),
+        )
+        await cues(page, 'Hello', 'Bonjour')
+        expect(await services()).toEqual(['CC1', 'CC4', 'SERVICE1', 'SERVICE63'])
+      }
+      if (extension === 'mp4')
+        await page.evaluate(() => {
+          const decode = VideoDecoder.prototype.decode
+          VideoDecoder.prototype.decode = function (chunk) {
+            if (chunk.type === 'key') {
+              window.seekKey = chunk.timestamp
+              VideoDecoder.prototype.decode = decode
+            }
+            decode.call(this, chunk)
+          }
+        })
+      // A seek past the key frame at 4s needs the line that began before it.
+      await move(page, 5)
+      await cues(page, 'Roll')
+      if (extension === 'mp4')
+        expect(await page.evaluate(() => window.seekKey)).toBeGreaterThanOrEqual(4e6)
+      await move(page, 3.2)
+      await cues(page)
+      await host.evaluate(({ player: { subtitles } }) => subtitles.setDelay(1))
+      await cues(page, 'Hello', 'Bonjour')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.setDelay(0))
+      await cues(page)
+      await move(page, 0.8)
+      await cues(page, 'Hello', 'Bonjour')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.selectService('CC4'))
+      await cues(page, 'World', 'Bonjour')
+      if (extension === 'mp4') {
+        // Only the first video angle carries closed captions.
+        const selection = await host.evaluate(async ({ player: { tracks, subtitles } }) => {
+          const angles = tracks.list.filter((t) => t.kind === 'video')
+          await tracks.select('video', angles[1].index)
+          return [subtitles.selected, subtitles.second]
+        })
+        expect(selection).toEqual([null, null])
+        expect(await services()).toEqual([])
+        await cues(page)
+        await host.evaluate(({ player: { tracks } }) => tracks.select('video', null))
+        await expect.poll(services).toContain('CC1')
+        expect(await loadSubtitles(page, 'WEBVTT\n\n00:00.000 --> 00:05.000\nLocal\n')).toBe('')
+        await host.evaluate(({ player: { subtitles } }) =>
+          subtitles.selectSecond(subtitles.list.find((t) => t.instreamId === 'CC1').index),
+        )
+        await cues(page, 'Local', 'Hello')
+        await host.evaluate(({ player: { tracks } }) =>
+          tracks.select('video', tracks.list.filter((t) => t.kind === 'video')[1].index),
+        )
+        await cues(page, 'Local')
+        expect(await host.evaluate(({ player: { subtitles } }) => subtitles.second)).toBeNull()
+        await loadSubtitles(page, null)
+      } else {
+        await page.evaluate(() => {
+          VideoDecoder.prototype.decode = () => {
+            throw new DOMException('Decoder lost', 'EncodingError')
+          }
+        })
+        await move(page, 4.8)
+        await expect(page.locator('#decoder')).toContainText('WASM', { timeout: 10000 })
+        expect(await services()).toEqual([])
+        expect(
+          await host.evaluate(({ player: { subtitles } }) => [
+            subtitles.selected,
+            subtitles.second,
+          ]),
+        ).toEqual([null, null])
+        await cues(page)
+      }
+      await host.evaluate(({ player: { subtitles } }) => subtitles.select(null))
+      await cues(page)
+    },
+  )
+}
+
 for (const [container, master] of [
   ['TS', '/cc.m3u8'],
   ['fMP4', '/cc-mp4.m3u8'],
@@ -361,7 +665,12 @@ for (const [container, master] of [
       await seek(page, 0.8)
       await tracks.selectOption('0')
       await cues(page, 'Hello')
+      const host = page.locator('xvp-player')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(1))
+      await cues(page, 'Hello', 'Bonjour')
       await seek(page, 2.2)
+      await cues(page, 'Hello', 'Bonjour')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(null))
       await cues(page, 'Hello')
       await tracks.selectOption('1')
       await cues(page, 'Bonjour')
@@ -383,6 +692,145 @@ for (const [container, master] of [
     },
   )
 }
+
+test('HLS pairs a WebVTT rendition with a service carried in the same video', async ({
+  page,
+  media,
+}, info) => {
+  serveCaptions(media.routes, info.outputPath())
+  const master = `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subtitles/en.m3u8"
+#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID="cc",NAME="French",LANGUAGE="fr",INSTREAM-ID="SERVICE1"
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.64001e,mp4a.40.2,wvtt",CLOSED-CAPTIONS="cc",SUBTITLES="subs"
+captions.m3u8
+`
+  media.routes.set('/paired.m3u8', (_, res) =>
+    res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }).end(master),
+  )
+  await open(page, media, 'hls', '/paired.m3u8', 2)
+  await seek(page, 0.8)
+  const host = page.locator('xvp-player')
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.select(subtitles.list.find((t) => !t.instreamId).index)
+    subtitles.selectSecond(subtitles.list.find((t) => t.instreamId).index)
+  })
+  await cues(page, 'At the platform', 'Bonjour')
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.selectService('SERVICE1')
+    subtitles.selectSecond(subtitles.list.find((t) => !t.instreamId).index)
+  })
+  await cues(page, 'At the platform', 'Bonjour')
+  await seek(page, 2.9)
+  await cues(page, 'On the train', 'Bonjour')
+  await seek(page, 3.5)
+  await cues(page, 'On the train')
+})
+
+for (const [protocol, path, words] of [
+  ['hls', '/languages.m3u8', ['At the platform', 'On the train']],
+  ['dash', '/fragmented.mpd', ['Departure', 'On board']],
+]) {
+  test(
+    protocol + ' keeps two separate subtitle renditions through seeks and a delay',
+    async ({ page, media }) => {
+      const tracks = await open(page, media, protocol, path, 2)
+      await seek(page, 0.8)
+      await tracks.selectOption('0')
+      const host = page.locator('xvp-player')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(1))
+      await cues(page, words[0], 'Départ')
+      await seek(page, 2.95)
+      await cues(page, words[1], 'En route')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.setDelay(2.15))
+      await cues(page, words[0], 'Départ')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.setDelay(0))
+      await cues(page, words[1], 'En route')
+      await page.locator('#play').press('c')
+      await cues(page)
+      await page.locator('#play').press('c')
+      await cues(page, words[1], 'En route')
+      await seek(page, 0.8)
+      await cues(page, words[0], 'Départ')
+      await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(null))
+      await cues(page, words[0])
+      await tracks.selectOption('')
+      await cues(page)
+    },
+  )
+}
+
+test('DASH exposes 608 and 708 services from the video adaptation', async ({
+  page,
+  media,
+}, info) => {
+  serveCaptions(media.routes, info.outputPath())
+  const mpd = `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT6S">
+    <Period>
+      <AdaptationSet contentType="video" mimeType="video/mp4">
+        <Accessibility schemeIdUri="urn:scte:dash:cc:cea-608:2015" value="CC1=eng"/>
+        <Accessibility schemeIdUri="urn:scte:dash:cc:cea-708:2015" value="1=lang:fra"/>
+        <Representation id="cc" codecs="avc1.64001e,mp4a.40.2" bandwidth="500000">
+          <SegmentList duration="2">
+            <Initialization sourceURL="cc-init.mp4"/>
+            <SegmentURL media="frag0.m4s"/>
+            <SegmentURL media="frag1.m4s"/>
+            <SegmentURL media="frag2.m4s"/>
+          </SegmentList>
+        </Representation>
+      </AdaptationSet>
+      <AdaptationSet id="2" contentType="text" lang="en" mimeType="text/vtt">
+        <Representation id="2" bandwidth="256"><BaseURL>subtitles/en.vtt</BaseURL></Representation>
+      </AdaptationSet>
+      <AdaptationSet id="3" contentType="text" lang="fr" mimeType="application/ttml+xml">
+        <Representation id="3" bandwidth="512"><BaseURL>subtitles/fr.ttml</BaseURL></Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`
+  media.routes.set('/cc.mpd', (_, res) =>
+    res.writeHead(200, { 'Content-Type': 'application/dash+xml' }).end(mpd),
+  )
+  let loads = 0
+  page.on('request', (r) => {
+    if (r.url().endsWith('/frag0.m4s')) loads++
+  })
+  await open(page, media, 'dash', '/cc.mpd', 4)
+  await seek(page, 0.8)
+  const host = page.locator('xvp-player')
+  const [cc, digital, english, french] = await host.evaluate(({ player: { subtitles } }) => {
+    const index = (id) => subtitles.list.find((t) => t.instreamId === id).index
+    const text = subtitles.list.filter((t) => !t.instreamId)
+    return [index('CC1'), index('SERVICE1'), ...text.map((t) => t.index)]
+  })
+  const second = (n) =>
+    host.evaluate(({ player: { subtitles } }, index) => subtitles.selectSecond(index), n)
+  await host.evaluate(({ player: { subtitles } }) => subtitles.selectService('CC1'))
+  await cues(page, 'Hello')
+  await second(digital)
+  await cues(page, 'Hello', 'Bonjour')
+  await second(english)
+  await cues(page, 'Hello', 'Waiting')
+  await host.evaluate(({ player: { subtitles } }, index) => subtitles.select(index), french)
+  await cues(page, 'En attente', 'Waiting')
+  expect(await host.evaluate(({ player: { subtitles } }) => subtitles.second)).toBe(english)
+  await second(null)
+  await cues(page, 'En attente')
+  expect(await host.evaluate(({ player: { subtitles } }) => subtitles.second)).toBeNull()
+  expect(
+    await host.evaluate(({ player: { subtitles } }) =>
+      subtitles.availableSecond.map((t) => t.index).sort(),
+    ),
+  ).toEqual([cc, digital, english].sort())
+  await second(cc)
+  await cues(page, 'En attente', 'Hello')
+  await host.evaluate(({ player: { subtitles } }) => subtitles.selectService('SERVICE1'))
+  await cues(page, 'Hello', 'Bonjour')
+  expect(loads).toBe(1)
+  await second(null)
+  await cues(page, 'Bonjour')
+  await seek(page, 3.2)
+  await cues(page)
+})
 
 test('HLS CEA-608 restores display memory on unbuffered seeks in both directions', async ({
   page,
@@ -588,6 +1036,77 @@ for (const [index, { codec, lines }] of fragmented.entries()) {
   })
 }
 
+test('a DASH image subsample gives way to text and returns after a seek', async ({
+  page,
+  media,
+}) => {
+  const xml =
+    '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:s="http://www.w3.org/ns/ttml#styling" ' +
+    'xmlns:m="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt" s:extent="4px 4px">' +
+    '<head><layout><region xml:id="r" s:origin="1px 2px" s:extent="1px 1px"/></layout></head>' +
+    '<body region="r"><div m:backgroundImage="urn:mpeg:14496-30:subs:1"/>' +
+    '<div begin="0.5s" m:backgroundImage="urn:mpeg:14496-30:subs:2"/></body></tt>'
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  const payload = bytes(xml, 'bad', png)
+  const subs = box(
+    'subs',
+    0x01000000,
+    1,
+    1,
+    Buffer.of(0, 3),
+    ...[xml.length, 3, png.length].flatMap((size) => [size, Buffer.alloc(6)]),
+  )
+  const moof = (offset) =>
+    box(
+      'moof',
+      box('mfhd', 0, 1),
+      box(
+        'traf',
+        box('tfhd', 0x020000, 1),
+        box('tfdt', 0, 0),
+        box('trun', 0x301, 1, offset, 2000, payload.length),
+        subs,
+      ),
+    )
+  media.routes.set('/subtitles/stpp-1.m4s', (_, res) =>
+    res
+      .writeHead(200, { 'Content-Type': 'application/mp4' })
+      .end(bytes(moof(moof(0).length + 8), box('mdat', payload))),
+  )
+  const tracks = await open(page, media, 'dash', '/fragmented.mpd')
+  await seek(page, 0.8)
+  await tracks.selectOption('1')
+  const image = page.locator('[data-xvp-bitmap]')
+  await expect(image).toBeVisible()
+  expect(
+    await image.evaluate((canvas) => [...canvas.getContext('2d').getImageData(0, 0, 1, 1).data]),
+  ).toEqual([255, 0, 0, 255])
+  await seek(page, 2.8)
+  await cues(page, 'En route')
+  await expect(image).toHaveCount(0)
+  await seek(page, 0.8)
+  await expect(image).toBeVisible()
+  await tracks.selectOption('')
+  await expect(image).toHaveCount(0)
+})
+
+test('switching a second DASH language keeps the local file playing', async ({ page, media }) => {
+  await open(page, media, 'dash')
+  await seek(page, 0.8)
+  expect(await loadSubtitles(page, 'WEBVTT\n\n00:00.000 --> 00:05.500\nLocal\n')).toBe('')
+  const choose = (index) =>
+    page.locator('xvp-player').evaluate(({ player }, n) => player.subtitles.selectSecond(n), index)
+  await choose(1)
+  await cues(page, 'Local', 'En attente')
+  await choose(0)
+  await cues(page, 'Local', 'Waiting')
+  await choose(null)
+  await cues(page, 'Local')
+})
+
 test('a malformed WVTT payload leaves the other MP4 subtitle track usable', async ({
   page,
   media,
@@ -606,6 +1125,11 @@ test('a malformed WVTT payload leaves the other MP4 subtitle track usable', asyn
   await cues(page)
   await tracks.selectOption('1')
   await cues(page, 'Départ')
+  const host = page.locator('xvp-player')
+  await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(0))
+  await expect(page.locator('#track-error')).toHaveText('Could not load the subtitle track.')
+  await cues(page, 'Départ')
+  await host.evaluate(({ player: { subtitles } }) => subtitles.selectSecond(null))
   await seek(page, 2.8)
   await cues(page, 'En route')
   await expect(page.locator('#track-error')).toBeEmpty()

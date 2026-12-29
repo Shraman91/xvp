@@ -1,11 +1,13 @@
 package com.xvpfoundation.xvp
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.view.Gravity
 import android.widget.FrameLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -20,13 +22,73 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Rule
 import org.junit.runner.RunWith
 
-/** Subtitles that are pictures, from a file to the display. */
+/** Subtitles from a file to the display. */
 @RunWith(AndroidJUnit4::class)
 class DrawnSubtitlesTest {
 
     @get:Rule val stage = StageRule()
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+
+    @Test
+    fun karaokeFollowsASeekOnTheDisplay(): Unit = runBlocking {
+        val view = show()
+        XvpPlayer(stage.activity).use { player ->
+            instrumentation.runOnMainSync { view.player = player }
+            player.open(Media("file:///android_asset/karaoke.mkv", start = 0.75.seconds, embeddedFonts = true))
+            withTimeout(15.seconds) {
+                player.selectSubtitles(player.state.first { it.isReady }.tracks.subtitles.single())
+                // In the attached font the two letters are solid blocks. The white part grows over the red.
+                player.cues.first { cues -> cues.singleOrNull()?.styles?.any { it.typeface != null } == true }
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                val pixels = IntArray(view.width * view.height)
+                suspend fun awaitWhite(fraction: Float) {
+                    var seen = 0f
+                    repeat(20) {
+                        bitmap.eraseColor(Color.TRANSPARENT)
+                        instrumentation.runOnMainSync { view.draw(Canvas(bitmap)) }
+                        bitmap.getPixels(pixels, 0, view.width, 0, 0, view.width, view.height)
+                        val white = pixels.count { it == Color.WHITE }
+                        val red = pixels.count { it == Color.RED }
+                        seen = white.toFloat() / (white + red)
+                        if (abs(seen - fraction) < 0.08f) return
+                        delay(50.milliseconds)
+                    }
+                    assertEquals(fraction, seen, absoluteTolerance = 0.08f)
+                }
+                awaitWhite(0.25f)
+                player.seekTo(2.25.seconds)
+                awaitWhite(0.75f)
+                player.seekTo(1.5.seconds)
+                awaitWhite(0.5f)
+            }
+        }
+    }
+
+    @Test
+    fun twoPictureTracksAreReadableAtTheSameTime(): Unit = runBlocking {
+        val view = show()
+        XvpPlayer(stage.activity).use { player ->
+            instrumentation.runOnMainSync { view.player = player }
+            player.open(Media("file:///android_asset/Signs.mkv", start = 6.seconds))
+            withTimeout(20.seconds) {
+                val tracks = player.state.first { it.isReady }.tracks.subtitles
+                assertEquals(listOf("en", "de", "fr"), tracks.map { it.language })
+                for (i in tracks.indices) {
+                    player.selectSubtitles(tracks[i])
+                    player.selectSecondSubtitles(tracks[(i + 1) % tracks.size])
+                    val both = player.cues.first { it.size == 2 }
+                    assertEquals(listOf(false, true), both.map { it.isSecond })
+                    assertTrue(both.all { it.picture != null })
+                    assertTrue(awaitYellow(view, isThere = true).isYellow())
+                    assertTrue(awaitYellow(view, isThere = true, above = true).isYellow())
+                    player.selectSecondSubtitles(null)
+                    player.cues.first { it.size == 1 }
+                    assertFalse(awaitYellow(view, isThere = false, above = true).isYellow())
+                }
+            }
+        }
+    }
 
     /** The clip has the same yellow HELLO as a Blu-ray disc, as a DVD and as television have it. */
     @Test
@@ -67,14 +129,15 @@ class DrawnSubtitlesTest {
     }
 
     /** Looks at the left leg of the H until it is there or gone, but not for long. */
-    private suspend fun awaitYellow(view: XvpVideoView, isThere: Boolean): Int {
+    private suspend fun awaitYellow(view: XvpVideoView, isThere: Boolean, above: Boolean = false): Int {
         var seen = 0
         repeat(20) {
             val display = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
             val (left, top) = IntArray(2).also(view::getLocationOnScreen)
-            seen =
-                checkNotNull(display.copy(Bitmap.Config.ARGB_8888, false))
-                    .getPixel(left + 495 * view.width / 1280, top + 625 * view.height / 720)
+            val bitmap = checkNotNull(display.copy(Bitmap.Config.ARGB_8888, false))
+            val x = left + 495 * view.width / 1280
+            fun dot(y: Int) = bitmap.getPixel(x, top + y * view.height / 720)
+            seen = if (above) (515..555).firstOrNull { y -> dot(y).isYellow() }?.let(::dot) ?: 0 else dot(625)
             if (seen.isYellow() == isThere) return seen
             delay(100.milliseconds)
         }

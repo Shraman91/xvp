@@ -39,6 +39,51 @@ struct OpeningMediaTests {
         == .unsupported)
   }
 
+  @Test(arguments: ["Bilingual.mkv", "Bilingual.mp4"])
+  func togglingSubtitlesRestoresBothLanguages(file: String) async throws {
+    let film = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appending(path: "../../../../testdata/\(file)").standardizedFileURL
+    let session = Session(isPrivate: true)
+    defer { session.close() }
+    let player = session.player
+    player.isMuted = true
+    try await player.open(film)
+    let tracks = player.subtitleTracks
+    try #require(tracks.count == 2)
+    session.choose(subtitles: tracks[0])
+    player.secondarySubtitleTrack = tracks[1]
+    try #require(player.secondarySubtitleTrack == tracks[1])
+    session.toggleSubtitles()
+    #expect(player.selectedSubtitleTrack == nil && player.secondarySubtitleTrack == nil)
+    session.toggleSubtitles()
+    #expect(player.selectedSubtitleTrack == tracks[0])
+    #expect(player.secondarySubtitleTrack == tracks[1])
+    try await player.seek(to: 3.5)
+    for _ in 0..<120 where player.secondaryCues.first?.text != "Zwei" {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(session.subtitleText == "Two")
+    #expect(player.secondaryCues.first?.text == "Zwei")
+  }
+
+  @Test func twoSubtitlesWithTheSameNameHaveDistinctMenuTitles() async throws {
+    let film = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appending(path: "../../../../testdata/Bilingual.mkv").standardizedFileURL
+    let session = Session(isPrivate: true)
+    defer { session.close() }
+    let player = session.player
+    try await player.open(film)
+    let tracks = player.subtitleTracks
+    try #require(tracks.count == 2)
+    let english = tracks[0].title(in: tracks)
+    let german = tracks[1].title(in: tracks)
+    let file = try await player.addSubtitles(
+      Data("1\n00:00:00,000 --> 00:00:03,000\nOne\n".utf8), label: english, language: "en")
+    let choices = player.subtitleTracks
+    #expect(file.title(in: choices) != tracks[0].title(in: choices))
+    #expect(tracks[1].title(in: choices) == german)
+  }
+
   @Test func opensWithCaptionsPrivately() async throws {
     let base = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .appending(path: "../../../../testdata/Clip.mp4").standardizedFileURL

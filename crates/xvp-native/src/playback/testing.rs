@@ -317,6 +317,8 @@ pub(super) struct Stage<F> {
     /// The time, the number of requests and the bytes that it took to get the first
     /// packets.
     pub first: Option<(Duration, usize, u64)>,
+    /// Pictures sent to the decoder just to prepare for the first visible one.
+    pub preroll: usize,
     outputs: [Output; 2],
     pub position: Time,
     pub rate: f64,
@@ -369,6 +371,7 @@ impl<F: Feed> Stage<F> {
             requests: Vec::new(),
             received: 0,
             first: None,
+            preroll: 0,
             outputs: Lane::ALL.map(output),
             position: Time::ZERO,
             rate: 1.0,
@@ -407,6 +410,7 @@ impl<F: Feed> Stage<F> {
                 | Input::Seek { .. }
                 | Input::Rate(_)
                 | Input::Select { .. }
+                | Input::SecondSubtitle { .. }
                 | Input::Subtitle { .. }
                 | Input::Prefer(_)
         );
@@ -519,6 +523,9 @@ impl<F: Feed> Stage<F> {
             } => {
                 let taken = (self.now, self.requests.len(), self.received);
                 self.first.get_or_insert(taken);
+                if lane == Lane::Picture {
+                    self.preroll += packets.iter().filter(|p| !p.shown).count();
+                }
                 for Packet { format, .. } in &packets {
                     if self
                         .formats
@@ -611,7 +618,9 @@ impl<F: Feed> Stage<F> {
                 assert!(!output.ended, "{lane:?} ends twice");
                 (output.used, output.ended) = (true, true);
             }
-            Act::Cues { from, until, cues } => self.cues.push((from, until, cues)),
+            Act::Cues {
+                from, until, cues, ..
+            } => self.cues.push((from, until, cues)),
             Act::Tell(news) => {
                 if let News::Status(status) = news {
                     assert_ne!(self.status(), Some(status), "this is no news");

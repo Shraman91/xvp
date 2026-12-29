@@ -17,6 +17,7 @@ mod picture;
 pub mod pictures;
 mod regions;
 pub mod segment;
+pub mod teletext;
 mod ttml;
 mod vobsub;
 use crate::decimal;
@@ -43,6 +44,8 @@ pub struct Cue {
     pub styles: Vec<StyleRun>,
     /// Optional caption placement, normalized to the video.
     pub placement: Option<Placement>,
+    /// Named ASS or SSA styling shared by copies of this cue.
+    pub appearance: Option<Arc<ass::Appearance>>,
     /// What to show in place of a text, for a subtitle that is a picture.
     pub picture: Option<Arc<Picture>>,
 }
@@ -212,6 +215,27 @@ pub fn webvtt_placement(settings: &str) -> Option<Placement> {
     placement(settings.split_whitespace(), &regions::Regions::default())
 }
 
+// WebVTT §6.3. The settings start immediately after the third digit of the
+// fraction. Some subtitle editors use the SubRip comma here too.
+fn vtt_time(input: &str) -> Option<(f64, &str)> {
+    let value = input.trim_ascii_start();
+    let point = value.find(['.', ','])?;
+    let (time, rest) = value.split_at_checked(point + 4)?;
+    if !time[point + 1..].bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut fields = time[..point].rsplit(':');
+    if fields.next()?.len() != 2
+        || fields.next()?.len() != 2
+        || !time[..point]
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c == b':')
+    {
+        return None;
+    }
+    Some((timestamp(time)?, rest))
+}
+
 fn timestamp(value: &str) -> Option<f64> {
     clock(value, false)
 }
@@ -263,6 +287,38 @@ pub fn styled_packet(input: &str, ass: bool) -> Option<(String, Vec<StyleRun>)> 
     markup::parse(text, ass)
 }
 
+// 3GPP TS 26.245 §5.17.1.1. Style records are ordered and disjoint, so
+// one walk over the characters suffices, even when some take two UTF-16 units.
+fn mov_styles(input: &str, boxes: &[u8]) -> Option<Vec<StyleRun>> {
+    let (count, records) = fragment::unique(boxes, b"styl").ok()?.split_first_chunk()?;
+    if records.len() != 12 * usize::from(u16::from_be_bytes(*count)) {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let mut chars = input.chars();
+    let (mut index, mut offset) = (0, 0u16);
+    let trim = input[..input.len() - input.trim_start().len()]
+        .encode_utf16()
+        .count() as u16;
+    let end = input.trim().encode_utf16().count() as u16;
+    let mut position = |target: u16| {
+        if target < index {
+            return None;
+        }
+        while index < target {
+            offset += chars.next()?.len_utf16() as u16;
+            index += 1;
+        }
+        Some(offset.saturating_sub(trim).min(end))
+    };
+    for row in records.as_chunks::<12>().0 {
+        let start = position(u16::from_be_bytes([row[0], row[1]]))?;
+        let end = position(u16::from_be_bytes([row[2], row[3]]))?;
+        markup::decorate(&mut runs, start, end, row[6] & 7, None);
+    }
+    Some(runs)
+}
+
 /// Decode a sample of a text track in a film. MOV text has its length in two bytes in
 /// front and can have boxes with styles behind. An ASS event in Matroska has fields
 /// instead of times. None if it says nothing, is damaged or is too long.
@@ -276,13 +332,31 @@ pub fn sample(
     if data.len() > MAX_CUE_BYTES {
         return None;
     }
-    let data = if codec == "mov_text" {
+    let (data, boxes) = if codec == "mov_text" {
         let (length, rest) = data.split_first_chunk()?;
-        rest.get(..u16::from_be_bytes(*length).into())?
+        rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))?
     } else {
-        data
+        (data, &[][..])
     };
-    let input = std::str::from_utf8(data).ok()?;
+    let decoded;
+    let input =
+        if codec == "mov_text" && matches!(data.first_chunk(), Some(b"\xfe\xff" | b"\xff\xfe")) {
+            let (pairs, extra) = data[2..].as_chunks::<2>();
+            if !extra.is_empty() {
+                return None;
+            }
+            let read = if data[0] == 0xfe {
+                u16::from_be_bytes
+            } else {
+                u16::from_le_bytes
+            };
+            decoded = char::decode_utf16(pairs.iter().copied().map(read))
+                .collect::<Result<String, _>>()
+                .ok()?;
+            &decoded
+        } else {
+            std::str::from_utf8(data).ok()?
+        };
     let ass = matches!(codec, "ass" | "ssa");
     let (style, body) = if ass {
         let mut fields = input.splitn(9, ',');
@@ -290,8 +364,15 @@ pub fn sample(
     } else {
         ("", input)
     };
-    let (text, styles) = markup::parse(body, ass)?;
-    let (placement, appearance) = script.resolve(style, body);
+    let mut program = ass.then(ass::Program::default);
+    let (text, mut styles) = markup::read(body, ass, program.as_mut())?;
+    if !boxes.is_empty()
+        && text == input.trim()
+        && let Some(runs) = mov_styles(input, boxes)
+    {
+        styles = runs;
+    }
+    let (placement, appearance) = script.resolve(style, body, program);
     Some((
         Cue {
             start,
@@ -299,6 +380,7 @@ pub fn sample(
             text,
             styles,
             placement,
+            appearance: appearance.clone().map(Arc::new),
             picture: None,
         },
         appearance,
@@ -323,7 +405,15 @@ pub fn parse(input: &str) -> Option<Vec<Cue>> {
 
 /// Parse with the frame rate of the video, which some old formats count in.
 pub fn parse_at(input: &str, rate: Option<f64>) -> Option<Vec<Cue>> {
-    parse_events(input, rate, |cue, _| cue, |cue| cue.start)
+    parse_events(
+        input,
+        rate,
+        |mut cue, style| {
+            cue.appearance = style.map(Arc::new);
+            cue
+        },
+        |cue| cue.start,
+    )
 }
 
 /// Keep named styles attached when ordering sidecar events.
@@ -402,6 +492,7 @@ fn parse_events<T>(
                 text,
                 styles,
                 placement: None,
+                appearance: None,
                 picture: None,
             };
             cues.push(wrap(cue, None));
@@ -441,27 +532,38 @@ fn parse_events<T>(
             let end = fields.next().and_then(timestamp);
             let style = fields.next().unwrap_or("");
             let text = fields.nth(5).and_then(|t| {
-                let parsed = markup::parse(t, true)?;
-                (layout, appearance) = script.resolve(style, t);
+                let mut program = ass::Program::default();
+                let parsed = markup::read(t, true, Some(&mut program))?;
+                (layout, appearance) = script.resolve(style, t, Some(program));
                 Some(parsed)
             });
             (start, end, text)
         } else if vtt && let Some((start, end)) = line.split_once("-->") {
-            layout = placement(end.split_whitespace().skip(1), &regions);
-            let body = lines
-                .by_ref()
-                .take_while(|s| !s.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            layout = layout.or_else(|| script.resolve("", &body).0);
-            (
-                timestamp(start),
-                end.split_whitespace().next().and_then(timestamp),
-                markup::parse(&body, false),
-            )
+            let Some((start, "")) = vtt_time(start.trim_ascii_end()) else {
+                continue;
+            };
+            let Some((end, settings)) = vtt_time(end) else {
+                continue;
+            };
+            layout = placement(settings.split_ascii_whitespace(), &regions);
+            let mut body = String::new();
+            while let Some(line) = lines.next_if(|s| !s.is_empty() && !s.contains("-->")) {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(line);
+                if body.len() > MAX_CUE_BYTES {
+                    break;
+                }
+            }
+            if body.contains('\0') {
+                body = body.replace('\0', "�");
+            }
+            layout = layout.or_else(|| script.resolve("", &body, None).0);
+            (Some(start), Some(end), markup::parse(&body, false))
         } else if !vtt && let Some((start, end)) = subrip_times(line) {
             let body = subrip_body(&mut lines);
-            layout = script.resolve("", &body).0;
+            layout = script.resolve("", &body, None).0;
             (Some(start), Some(end), markup::parse(&body, false))
         } else {
             continue;
@@ -479,6 +581,7 @@ fn parse_events<T>(
                     text,
                     placement: layout,
                     styles,
+                    appearance: None,
                     picture: None,
                 },
                 appearance,
@@ -586,6 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn webvtt_recovers_after_an_arrow_and_a_bad_time() {
+        let cues = parse(
+            "WEBVTT\n\n-->\n00:00.000 --> 00:01.000\nA\0B\n\
+            00:01.000 --> 00:02.000\nC\n\n0:2.000 --> 00:03.000\nBad\n\n\
+            00:03.00 --> 00:04.000\nBad\n\n\u{b}00:04.000 --> 00:05.000\nBad\n\n\
+            00:05.000 --> 00:06.000\0\nD",
+        )
+        .unwrap();
+        assert_eq!(
+            cues.iter().map(|cue| &*cue.text).collect::<Vec<_>>(),
+            ["A�B", "C", "D"]
+        );
+        assert_eq!((cues[2].start, cues[2].end), (5., 6.));
+    }
+
+    #[test]
     fn unicode_styling_and_intervals() {
         let cues=parse("\u{feff}WEBVTT\r\n\r\n00:01.250 --> 00:02.000 align:center\r\n<i>سلام</i>\r\nworld\r\n\r\n2\n00:00:00,100 --> 00:00:02,020\nearlier").unwrap();
         assert_eq!(cues.len(), 2);
@@ -598,9 +717,11 @@ mod tests {
                 styles: vec![StyleRun {
                     start: 0,
                     end: 4,
-                    flags: 2
+                    flags: 2,
+                    color: None,
                 }],
                 placement: None,
+                appearance: None,
                 picture: None,
             }
         );
@@ -693,6 +814,70 @@ mod tests {
             packet(r"0,1,Default,,0,0,0,,{\p1}m 0 0 l 1 1{\p0}A\hB", true).as_deref(),
             Some("A\u{a0}B")
         );
+    }
+
+    #[test]
+    fn oversized_webvtt_text_does_not_hide_the_following_cue() {
+        let large = "x".repeat(MAX_CUE_BYTES);
+        let file = format!(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n{large}\nx\n\n00:01.000 --> 00:02.000\nNext"
+        );
+        let cues = parse(&file).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!((&*cues[0].text, cues[0].start), ("Next", 1.));
+    }
+
+    #[test]
+    fn mov_text_styles_count_characters_and_end_before_the_next_one() {
+        let mut data = b"\0\x06\xf0\x9f\x99\x82ab\0\0\0\x16styl\0\x01\0\x01\0\x02\0\x01\x07\x18\xff\xff\xff\xff".to_vec();
+        let read = |bytes: &[u8]| {
+            sample("mov_text", bytes, &ass::Script::default(), 0., 1.)
+                .unwrap()
+                .0
+        };
+        for end in 8..data.len() {
+            let cue = read(&data[..end]);
+            assert_eq!(cue.text, "🙂ab");
+            assert!(cue.styles.is_empty());
+        }
+        let cue = read(&data);
+        assert_eq!(cue.styles.len(), 1);
+        let run = cue.styles[0];
+        assert_eq!((run.start, run.end, run.flags), (2, 3, 7));
+        let mut wide = b"\0\x0a\xfe\xff\xd8\x3d\xde\x42\0a\0b".to_vec();
+        wide.extend_from_slice(&data[8..]);
+        assert_eq!(read(&wide), cue);
+        let mut little = b"\0\x0a\xff\xfe\x3d\xd8\x42\xde\x61\0\x62\0".to_vec();
+        little.extend_from_slice(&data[8..]);
+        assert_eq!(read(&little), cue);
+        for malformed in [b"\0\x03\xff\xfeA".as_slice(), b"\0\x04\xfe\xff\xd8\x3d"] {
+            assert!(sample("mov_text", malformed, &ass::Script::default(), 0., 1.).is_none());
+        }
+        // The text survives a record count larger than the box.
+        little[21] = 2;
+        assert_eq!(read(&little).text, cue.text);
+        assert!(read(&little).styles.is_empty());
+        data[21] = 4;
+        assert!(read(&data).styles.is_empty());
+        data[21] = 2;
+        data.extend_from_within(18..30);
+        data[11] = 34;
+        data[17] = 2;
+        assert!(read(&data).styles.is_empty());
+    }
+
+    #[test]
+    fn native_packets_and_sidecar_files_keep_the_same_script_style() {
+        let header = "PlayResY: 400\n[V4+ Styles]\nFormat: Name, Outline, Shadow, Alignment\nStyle: Main,3,2,8\n[Events]";
+        let script = ass::Script::parse(header);
+        let (cue, style) = sample("ass", b"0,0,Main,,0,0,0,,One", &script, 1., 2.).unwrap();
+        let file = format!("{header}\nDialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,One");
+        let text = parse(&file).unwrap();
+        assert_eq!(cue.appearance.as_deref(), style.as_ref());
+        assert_eq!(cue.appearance, text[0].appearance);
+        let named = cue.appearance.unwrap();
+        assert_eq!(named.outline.unwrap().0, 3. / 400.);
+        assert_eq!(named.shadow.unwrap().0, 2. / 400.);
     }
 
     #[test]

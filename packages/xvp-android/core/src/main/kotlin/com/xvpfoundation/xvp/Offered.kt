@@ -10,8 +10,8 @@ internal class Offered(
     /** So many of the first [subtitles] are in the media. The others are files of their own. */
     private val inside: Int = subtitles.size,
     unsupported: List<Track> = emptyList(),
-    /** The first of the [subtitles] that can be on as well as others. Rust can do that only with files. */
-    private val second: Int = inside,
+    /** Places in the media that can be the second language. */
+    private val second: Set<Int> = emptySet(),
 ) {
     // Frozen here, so that all states of the player share the same lists.
 
@@ -50,7 +50,8 @@ internal class Offered(
     /** The track of a file, by its place in [Media.subtitles]. Null if the offer is older than the file. */
     fun file(place: Int): Track.Subtitles? = subtitles.getOrNull(inside + place)
 
-    fun canBeSecond(track: Track.Subtitles): Boolean = (place(track) ?: -1) >= second
+    fun canBeSecond(track: Track.Subtitles): Boolean =
+        place(track)?.let { !subtitles[it].isForced && (it >= inside || it in second) } == true
 }
 
 /** Makes tracks for the app. Their IDs come from what they are, so that they are the same after a new connection. */
@@ -91,6 +92,12 @@ internal fun News.Offer.tracks(): Offered {
             },
         // Rust puts the files behind all others, and says nothing of their format.
         inside = subtitles.count { it.codec.isNotEmpty() },
+        second =
+            if (twoSubtitles) subtitles.indices.toSet()
+            else subtitles.indices.filterTo(mutableSetOf()) {
+                val track = subtitles[it]
+                track.service != null && (track.codec == "cea608" || track.codec == "cea708")
+            },
         unsupported = missing.map { if (it.isPicture) it.video(names) else it.audio(names) },
     )
 }
@@ -230,7 +237,6 @@ private val SOUND_TYPES =
         "tta" to "audio/x-tta",
     )
 
-/** By the names that Rust has for them. */
 private val SUBTITLE_TYPES =
     mapOf(
         "webvtt" to "text/vtt",
@@ -241,6 +247,8 @@ private val SUBTITLE_TYPES =
         "ttml" to "application/ttml+xml",
         "stpp" to "application/ttml+xml",
         "mov_text" to "application/x-quicktime-tx3g",
+        "dvb_teletext" to "application/teletext",
+        "eia_608" to "application/cea-608",
         "cea608" to "application/cea-608",
         "cea708" to "application/cea-708",
     )

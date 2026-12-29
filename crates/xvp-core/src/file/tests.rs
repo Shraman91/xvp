@@ -132,6 +132,7 @@ const OTHERS: [(&str, &[u8]); 20] = [
 fn opening(size: usize, host: Host) -> Opening {
     Opening {
         music: false,
+        recordings: false,
         size: size as u64,
         host,
         search: Search::New,
@@ -153,6 +154,22 @@ fn reader(opening: &Opening, bytes: &[u8]) -> &'static str {
         Search::Wave(_) => "wave",
         Search::New | Search::Pieces(_) | Search::Look(_) => unreachable!("no reader of a format"),
     }
+}
+
+#[test]
+fn a_host_with_another_reader_can_request_recordings_for_captions() {
+    let bytes = sample!("broadcast.ts");
+    let mut read = opening(
+        bytes.len(),
+        Host {
+            equipped: true,
+            ..Host::default()
+        },
+    );
+    assert_eq!(reader(&read, &bytes), "nobody");
+    read.recordings();
+    assert_eq!(reader(&read, &bytes), "streams");
+    assert!(finish(read, &bytes).is_some());
 }
 
 #[test]

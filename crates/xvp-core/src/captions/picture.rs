@@ -26,7 +26,8 @@ pub struct Picture {
     pub height: u32,
     /// Where it lies. Its pixels need not be square.
     pub place: Place,
-    dots: Box<[u8]>,
+    png: Option<Arc<[u8]>>,
+    dots: Arc<[u8]>,
     colors: Colors,
 }
 
@@ -128,16 +129,78 @@ impl Picture {
             width: width as u32,
             height: height as u32,
             place: plane.place((x + left, y + top), (width, height)),
+            png: None,
             dots: seen.into(),
             colors: *colors,
         })
+    }
+
+    /// Inspect compressed data before a platform decoder can allocate its canvas.
+    pub(super) fn from_png(bytes: Vec<u8>, place: Place) -> Option<Self> {
+        let mut data = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+        let mut image = false;
+        let mut size = None;
+        loop {
+            let (length, rest) = data.split_first_chunk()?;
+            let end = (u32::from_be_bytes(*length) as usize).checked_add(4)?;
+            let (part, rest) = rest.split_at_checked(end)?;
+            let (check, next) = rest.split_first_chunk()?;
+            // PNG §5.5: CRC-32 covers the chunk type and payload.
+            let mut crc = u32::MAX;
+            for byte in part {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            if !crc != u32::from_be_bytes(*check) {
+                return None;
+            }
+            match &part[..4] {
+                b"IHDR" if size.is_none() && part.len() == 17 => {
+                    let width = u32::from_be_bytes(part[4..8].try_into().ok()?);
+                    let height = u32::from_be_bytes(part[8..12].try_into().ok()?);
+                    let sides = 1..=LONGEST as u32;
+                    if !sides.contains(&width)
+                        || !sides.contains(&height)
+                        || width * height > MOST as u32
+                    {
+                        return None;
+                    }
+                    size = Some((width, height));
+                }
+                b"IHDR" | b"acTL" => return None,
+                _ if size.is_none() => return None,
+                b"pHYs" if part.len() != 13 || part[4..8] != part[8..12] => return None,
+                b"IDAT" => image |= part.len() > 4,
+                b"IEND" if part.len() == 4 && image && next.is_empty() => break,
+                b"IEND" => return None,
+                _ => {}
+            }
+            data = next;
+        }
+        let (width, height) = size?;
+        Some(Self {
+            width,
+            height,
+            place,
+            png: Some(bytes.into()),
+            dots: Arc::default(),
+            colors: [[0; 4]; 256],
+        })
+    }
+
+    /// The compressed PNG of an IMSC subtitle. The platform decodes it in place
+    /// of using the indexed pixels of a disc or broadcast.
+    pub fn png(&self) -> Option<&[u8]> {
+        self.png.as_deref()
     }
 
     /// Its pixels from left to right and from top to bottom: red, green, blue and how opaque
     /// it is, in a byte each. The colors are multiplied by the last one.
     pub fn pixels(&self) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(4 * self.dots.len());
-        for dot in &self.dots {
+        for dot in self.dots.iter() {
             pixels.extend_from_slice(&self.colors[usize::from(*dot)]);
         }
         pixels
@@ -160,7 +223,7 @@ impl Picture {
 
     /// How many bytes it takes in memory.
     pub fn size(&self) -> usize {
-        size_of::<Self>() + self.dots.len()
+        size_of::<Self>() + self.dots.len() + self.png().map_or(0, <[u8]>::len)
     }
 }
 
@@ -171,6 +234,7 @@ impl PartialEq for Picture {
             || (self.width, self.height, self.place) == (other.width, other.height, other.place)
                 && self.colors == other.colors
                 && self.dots == other.dots
+                && self.png == other.png
     }
 }
 
@@ -284,7 +348,7 @@ impl Plane {
 fn move_in(bar: f64, mut parts: Vec<(&mut f64, f64)>) {
     // The others are too large to go anywhere.
     parts.retain(|(_, size)| bar > 0. && *size < 1. - 2. * MARGIN);
-    let inside = |at: f64, size: f64| at.clamp(MARGIN, 1. - MARGIN - size);
+    let inside = |at: f64, size: f64| crate::order::within(at, MARGIN, 1. - MARGIN - size);
     let is_out = |at: f64, size: f64| at < 0. || at + size > 1.;
     let out = parts.iter().map(|(at, size)| (**at, *size));
     let ways = out.filter(|(at, size)| is_out(*at, *size));
@@ -346,6 +410,52 @@ mod tests {
             let (right, bottom) = (place.left + place.width, place.top + place.height);
             [place.left, place.top, right, bottom].map(|part| (part * 1000.).round() as i32)
         })
+    }
+
+    #[test]
+    fn png_subtitles_reject_every_truncation_and_single_bit_error() {
+        let bytes = crate::base64::decode(super::super::ttml::RED.as_bytes()).unwrap();
+        let place = Place {
+            left: 0.,
+            top: 0.,
+            width: 1.,
+            height: 1.,
+        };
+        assert!(Picture::from_png(bytes.clone(), place).is_some());
+        for i in 0..bytes.len() {
+            assert!(Picture::from_png(bytes[..i].to_vec(), place).is_none());
+            for bit in 0..8 {
+                let mut damaged = bytes.clone();
+                damaged[i] ^= 1 << bit;
+                assert!(Picture::from_png(damaged, place).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn png_canvas_is_checked_before_platform_decoding() {
+        let bytes = crate::base64::decode(super::super::ttml::RED.as_bytes()).unwrap();
+        let place = Place {
+            left: 0.,
+            top: 0.,
+            width: 1.,
+            height: 1.,
+        };
+        let (header, data) = bytes.split_at(33);
+        let inspect = |chunk: &[u8]| Picture::from_png([header, chunk, data].concat(), place);
+        // Pixel aspect ratio must be square. These chunks include their CRC.
+        assert!(inspect(b"\0\0\0\x09pHYs\0\0\0\x01\0\0\0\x01\0\x4f\x25\xc4\xd6").is_some());
+        assert!(inspect(b"\0\0\0\x09pHYs\0\0\0\x02\0\0\0\x01\0\xc9\xb1\xb6\x78").is_none());
+        assert!(inspect(b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\xf3\x8d\x93\x70").is_none());
+        assert!(inspect(&header[8..]).is_none());
+        assert!(Picture::from_png([header, &data[data.len() - 12..]].concat(), place).is_none());
+        for (width, height, crc) in [(4097u32, 1u32, 0xb1e30042u32), (4096, 1025, 0xaa6e4f6f)] {
+            let mut large = bytes.clone();
+            large[16..20].copy_from_slice(&width.to_be_bytes());
+            large[20..24].copy_from_slice(&height.to_be_bytes());
+            large[29..33].copy_from_slice(&crc.to_be_bytes());
+            assert!(Picture::from_png(large, place).is_none());
+        }
     }
 
     #[test]

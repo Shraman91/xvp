@@ -60,6 +60,96 @@ fn hears(name: &str, command: Command) {
     }
 }
 
+#[test]
+fn an_inline_color_keeps_the_opacity_of_the_line() {
+    let cues = xvp_core::captions::parse(
+        r"[V4+ Styles]
+Format: Name, PrimaryColour
+Style: Main,&H80FFFFFF
+[Events]
+Dialogue: 0,0:00:00.00,0:00:01.00,Main,,0,0,0,,One {\c&H563412&}two",
+    )
+    .unwrap();
+    assert_eq!(cues[0].appearance.as_ref().unwrap().rgba, 0xffff_ff7f);
+    assert_eq!(cues[0].styles[0].color, Some(0x123456));
+    let message = Message::Cues {
+        first: &cues,
+        second: &[],
+        drawn: &Drawn::default(),
+    };
+    let argb = 0x7f12_3456_u32.to_le_bytes();
+    assert!(message.write(3).windows(4).any(|color| color == argb));
+}
+
+#[test]
+fn a_sampled_line_sends_its_effects_with_the_visible_text() {
+    let lines = xvp_core::captions::parse(
+        r"[Script Info]
+PlayResX: 200
+PlayResY: 100
+[V4+ Styles]
+Format: Name, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Outline, Shadow
+Style: Main,20,&H00FFFFFF,&H000000FF,&H00000000,&H0000FF00,2,3
+[Events]
+Dialogue: 0,0:00:00.00,0:00:02.00,Main,,0,0,0,,{\fad(2000,0)\fscx125\fscy90\frz12\kf200}Hi",
+    )
+    .unwrap();
+    let cue = lines[0].sample(1.);
+    let frame = cue.appearance.as_ref().unwrap().sampled().unwrap();
+    assert_eq!((frame.opacity, frame.rotation), (0.5, 12.));
+    assert_eq!(frame.karaoke[0].progress, 0.5);
+    tells(
+        "cues-karaoke",
+        &Message::Cues {
+            first: &[],
+            second: &[cue],
+            drawn: &Drawn::default(),
+        },
+    );
+}
+
+#[test]
+fn a_picture_and_styled_second_language_travel_together() {
+    let first = xvp_core::captions::parse(
+        r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:s="http://www.w3.org/ns/ttml#styling" s:extent="4px 4px"><head><layout>
+        <region xml:id="r" s:origin="1px 2px" s:extent="1px 1px"/>
+        </layout></head><body><div region="r" begin="1s" end="3s">
+        <image type="image/png" s:extent="1px 1px" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="/>
+        </div></body></tt>"#,
+    )
+    .unwrap();
+    let second = xvp_core::captions::parse(
+        r"[V4+ Styles]
+Format: Name, Fontname, PrimaryColour, Bold
+Style: Main,Page,&H80FFFFFF,-1
+[Events]
+Dialogue: 0,0:00:01.00,0:00:03.00,Main,,0,0,0,,{\c&HFFFFFF&}One {\c&H563412&}two",
+    )
+    .unwrap();
+    let mut drawn = Drawn::default();
+    drawn.renew(first.iter().chain(&second));
+    tells(
+        "cues-png-text",
+        &Message::Cues {
+            first: &first,
+            second: &second,
+            drawn: &drawn,
+        },
+    );
+    // The second language on its own must not replace the first.
+    let news = &News::SecondCues(second);
+    assert!(Message::News { news, number: 9 }.write(3).is_empty());
+}
+
+#[test]
+fn only_a_recognized_font_reaches_android() {
+    // A name table with one Windows Unicode family name.
+    let bytes = b"OTTO\0\x01\0\x10\0\0\0\0name\0\0\0\0\0\0\0\x1c\0\0\0\x1a\
+        \0\0\0\x01\0\x12\0\x03\0\x01\x04\x09\0\x01\0\x08\0\0\0P\0a\0g\0e";
+    news("font", News::Font(piece(bytes)));
+    news("font-damaged", News::Font(piece(&bytes[..bytes.len() - 1])));
+}
+
 /// A subtitle of a disc: a line of so many white pixels, half of which one can look through.
 fn sign(width: u8) -> Vec<Cue> {
     let state = [0x16, 0, 19, 7, 128, 4, 56, 0x10, 0, 0, 0x80, 0, 0, 1];
@@ -167,6 +257,7 @@ fn kotlin_can_say_everything() {
             headers: true,
         }),
         breaks: true,
+        embedded_fonts: false,
         plays: false,
         rate: 1.25,
         scripts: vec![script(), Script::default()],
@@ -190,12 +281,26 @@ fn kotlin_can_say_everything() {
         date: Time::ZERO,
         client_data: None,
         breaks: false,
+        embedded_fonts: false,
         plays: true,
         rate: 1.,
         scripts: Vec::new(),
         wishes: Wishes::default(),
     };
     hears("open-file", Command::Open(Box::new(file.clone())));
+    let mut trusted = file.clone();
+    trusted.embedded_fonts = true;
+    trusted.breaks = true;
+    hears("open-font", Command::Open(Box::new(trusted)));
+    let mut unknown = sample("open-font");
+    let ordinary = sample("open-file");
+    let option = unknown
+        .iter()
+        .zip(ordinary)
+        .position(|(&a, b)| a != b)
+        .unwrap();
+    unknown[option] |= 4;
+    assert_eq!(Command::read(&unknown), None);
     hears("prepare", Command::Prepare(Some(Box::new(file))));
     hears("prepare-nothing", Command::Prepare(None));
     hears("follow", Command::Follow { item: 3, number: 9 });
@@ -415,9 +520,17 @@ fn rust_can_say_everything() {
         pictures: vec![quality],
         sounds: vec![sound],
         subtitles: vec![subtitle],
+        two_subtitles: false,
         missing: vec![missing],
     };
     tells("offer", &Message::Offer(&offer, &[script()]));
+    let film = Offer {
+        two_subtitles: true,
+        ..offer.clone()
+    };
+    let mut expected = Message::Offer(&offer, &[script()]).write(3);
+    expected[0] = 30;
+    assert_eq!(Message::Offer(&film, &[script()]).write(3), expected);
     let (lane, choice) = (Lane::Sound, 4);
     news("chosen", News::Chosen { lane, choice });
     let placed = Cue {
@@ -427,6 +540,7 @@ fn rust_can_say_everything() {
         styles: vec![StyleRun {
             start: 0,
             end: 5,
+            color: None,
             flags: 3,
         }],
         placement: Some(Placement {
@@ -447,6 +561,7 @@ fn rust_can_say_everything() {
             }),
         }),
         picture: None,
+        appearance: None,
     };
     let plain = Cue {
         start: 0.,
@@ -455,6 +570,7 @@ fn rust_can_say_everything() {
         styles: Vec::new(),
         placement: None,
         picture: None,
+        appearance: None,
     };
     let (first, second) = (&[placed][..], &[plain][..]);
     let drawn = &Drawn::default();

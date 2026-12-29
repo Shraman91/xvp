@@ -29,6 +29,7 @@ export type Details = {
   channels: number
 }
 export type FileTrack = {
+  instreamId?: string
   index: number
   label: string
   language: string
@@ -53,6 +54,8 @@ export type TextPacket = {
   /** Lines before the text, including the settings of WebVTT in WebM. */
   lines?: number
   fonts?: Uint8Array<ArrayBuffer>[]
+  /** Raw QuickTime cdat atoms. The general demuxer unpacks A/53 triplets. */
+  cdat?: boolean
   bitmap?: true
   start: number
   duration: number
@@ -586,6 +589,7 @@ function stream<T extends Output>(
   configure?: (video: Details) => Promise<boolean>,
   cache?: IdleWorker,
   joining?: () => boolean,
+  watch?: (packet: Packet) => void,
 ) {
   signal.throwIfAborted()
   // XVP converts most segments by itself, in the same worker. That tells when it
@@ -768,6 +772,8 @@ function stream<T extends Output>(
     }
     worker.onmessageerror = () => failed('The codec worker returned an unreadable message.')
     worker.onmessage = ({ data: reply }: MessageEvent<Reply | Packets>) => {
+      if (watch && awaiting === undefined && !signal.aborted && 'packets' in reply)
+        for (const packet of reply.packets) watch(packet)
       const data = 'packets' in reply ? chunks(job, reply.packets) : reply
       if (awaiting !== undefined) {
         if ('sought' in data) {
@@ -1007,9 +1013,10 @@ export function textPackets(
   start: number,
   fullReader: boolean,
   embeddedFonts: boolean,
+  raw: boolean,
 ) {
   return stream<TextPacket>(
-    { file, track: 'text', software: false, fullReader, index, start, embeddedFonts },
+    { file, track: 'text', software: false, fullReader, index, start, embeddedFonts, raw },
     signal,
   ).getReader()
 }
@@ -1051,10 +1058,15 @@ export function packets<T extends Track>(
   signal: AbortSignal,
   fullReader: boolean,
   index?: number,
+  watch?: (packet: Packet) => void,
 ) {
   return stream<T extends 'video' ? EncodedVideoChunk : EncodedAudioChunk>(
     { file, track, start, software: false, fullReader, index },
     signal,
+    undefined,
+    undefined,
+    undefined,
+    watch,
   )
 }
 

@@ -2,6 +2,8 @@ package com.xvpfoundation.xvp
 
 import android.graphics.Bitmap
 import android.graphics.RectF
+import android.graphics.Typeface
+import androidx.annotation.ColorInt
 import androidx.compose.runtime.Immutable
 import java.util.Objects
 import kotlin.time.Duration
@@ -24,6 +26,7 @@ internal constructor(
     public val isSecond: Boolean,
     /** What the engine has in place of an image. It is a lot smaller. */
     internal val picture: CuePicture?,
+    internal val appearance: EngineCue.Appearance?,
 ) {
     public constructor(
         text: String,
@@ -33,7 +36,7 @@ internal constructor(
         placement: CuePlacement? = null,
         image: Bitmap? = null,
         isSecond: Boolean = false,
-    ) : this(text, start, end, styles, placement, image, isSecond, picture = null)
+    ) : this(text, start, end, styles, placement, image, isSecond, picture = null, appearance = null)
 
     /** For subtitles that are pictures, such as those of a disc. It covers the whole video. */
     public val image: Bitmap?
@@ -60,9 +63,10 @@ internal constructor(
                 placement == other.placement &&
                 appImage == other.appImage &&
                 isSecond == other.isSecond &&
-                picture == other.picture
+                picture == other.picture &&
+                appearance == other.appearance
 
-    override fun hashCode(): Int = Objects.hash(text, start, end, styles, placement, appImage, isSecond, picture)
+    override fun hashCode(): Int = Objects.hash(text, start, end, styles, placement, appImage, isSecond, picture, appearance)
 
     override fun toString(): String =
         "Cue(text=$text, start=$start, end=$end, styles=$styles, placement=$placement, " +
@@ -71,6 +75,7 @@ internal constructor(
 
 /** How a part of [Cue.text] looks, from the letter at [start] up to the one before [end]. */
 @Immutable
+@OptIn(ExperimentalVersionOverloading::class)
 public class CueStyle(
     /** The first letter, as an index in [Cue.text]. */
     public val start: Int,
@@ -84,6 +89,10 @@ public class CueStyle(
     public val isUnderlined: Boolean = false,
     /** Whether there is a line through the letters. */
     public val isStruckThrough: Boolean = false,
+    /** Color of the letters as ARGB. Null for the viewer's usual color. */
+    @param:IntroducedAt("1") @get:ColorInt public val color: Int? = null,
+    /** The font that came with the film. Null unless [Media.embeddedFonts] is on and the font could be loaded. */
+    @param:IntroducedAt("1") public val typeface: Typeface? = null,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other ||
@@ -93,13 +102,16 @@ public class CueStyle(
                 isBold == other.isBold &&
                 isItalic == other.isItalic &&
                 isUnderlined == other.isUnderlined &&
-                isStruckThrough == other.isStruckThrough
+                isStruckThrough == other.isStruckThrough &&
+                color == other.color &&
+                typeface == other.typeface
 
-    override fun hashCode(): Int = Objects.hash(start, end, isBold, isItalic, isUnderlined, isStruckThrough)
+    override fun hashCode(): Int =
+        Objects.hash(start, end, isBold, isItalic, isUnderlined, isStruckThrough, color, typeface)
 
     override fun toString(): String =
         "CueStyle(start=$start, end=$end, isBold=$isBold, isItalic=$isItalic, isUnderlined=$isUnderlined, " +
-            "isStruckThrough=$isStruckThrough)"
+            "isStruckThrough=$isStruckThrough, color=$color, typeface=$typeface)"
 }
 
 /** Where the box of a cue lies. Numbers are parts of the video, from 0 to 1. Out of range becomes the nearest one. */

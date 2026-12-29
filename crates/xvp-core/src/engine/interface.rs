@@ -245,6 +245,8 @@ pub struct Preferences {
     /// How far from the end of a live stream the viewer wants to be. None for
     /// where the service wants its viewers.
     pub distance: Option<Time>,
+    /// Whether to load the subtitle fonts of this file. Only for a trusted source.
+    pub embedded_fonts: bool,
     /// How much media there is memory for. None for as much as seems useful.
     pub memory: Option<Memory>,
 }
@@ -402,6 +404,13 @@ pub enum Event<'a> {
         /// Show them this much later than the picture.
         delay: Time,
     },
+    /// Choose a second subtitle track on the same timeline.
+    SecondSubtitle {
+        /// Position in the announced ones.
+        track: Option<usize>,
+        /// Show this language this much later than the picture.
+        delay: Time,
+    },
     /// The answer to [`Command::Inspect`], one for each format in its order.
     Inspected(&'a [bool]),
     /// Something that the engine reads arrived.
@@ -521,6 +530,8 @@ pub enum Command {
     /// because the next stretch can repeat a cue. Keep the newest
     /// [`STRETCHES`] of the same choice.
     Cues {
+        /// Whether these are for the second language.
+        second: bool,
         /// Where the stretch starts.
         from: Time,
         /// Where it ends.

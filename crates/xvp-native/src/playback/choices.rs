@@ -15,9 +15,9 @@ pub(super) struct Choices {
     offer: Offer,
     picture: Option<Quality>,
     sound: Option<Quality>,
-    subtitle: Option<Subtitle>,
+    subtitles: [Option<(usize, Subtitle)>; 2],
     /// How much later to show the subtitles.
-    pub delay: Time,
+    pub delay: [Time; 2],
 }
 
 fn quality(wanted: &Quality, list: &[Quality]) -> Option<usize> {
@@ -66,13 +66,19 @@ impl Choices {
     }
 
     /// The same for subtitles.
-    pub fn read(&mut self, choice: Option<usize>) -> bool {
+    pub fn read(&mut self, slot: usize, choice: Option<usize>) -> bool {
         let chosen = choice.and_then(|at| self.offer.subtitles.get(at).cloned());
-        let known = chosen.is_some() == choice.is_some();
-        if known {
-            self.subtitle = chosen;
+        if chosen.is_none() && choice.is_some() {
+            return false;
         }
-        known
+        if slot == 1
+            && !self.offer.two_subtitles
+            && chosen.as_ref().is_some_and(|track| track.inside.is_none())
+        {
+            return false;
+        }
+        self.subtitles[slot] = choice.zip(chosen);
+        true
     }
 
     /// Where a choice is in the offer.
@@ -85,15 +91,21 @@ impl Choices {
     }
 
     /// Where the subtitles are in the offer.
-    pub fn text(&self) -> Option<usize> {
-        let wanted = self.subtitle.as_ref()?;
+    pub fn text(&self, slot: usize) -> Option<usize> {
+        let (index, wanted) = self.subtitles[slot].as_ref()?;
+        // Two tracks can have the same name and language.
+        if self.offer.subtitles.get(*index) == Some(wanted) {
+            return Some(*index);
+        }
         self.offer.subtitles.iter().position(|one| one == wanted)
     }
 
     /// Whether they are pictures.
     pub fn draws(&self) -> bool {
-        let chosen = self.subtitle.as_ref();
-        chosen.is_some_and(|subtitle| are_pictures(subtitle.codec))
+        self.subtitles
+            .iter()
+            .flatten()
+            .any(|(_, track)| are_pictures(track.codec))
     }
 }
 
@@ -108,6 +120,35 @@ mod tests {
             bandwidth,
             ..Quality::default()
         }
+    }
+
+    #[test]
+    fn a_second_text_track_must_be_supported_and_can_change_number() {
+        let mut choices = Choices::default();
+        let track = |codec| Subtitle {
+            codec,
+            language: "en".into(),
+            label: "English".into(),
+            making: Default::default(),
+            captions: false,
+            forced: false,
+            inside: None,
+        };
+        let mut offer = Offer {
+            subtitles: vec![track("subrip"), track("hdmv_pgs_subtitle")],
+            ..Offer::default()
+        };
+        choices.offer(offer.clone());
+        assert!(!choices.read(1, Some(0)));
+        assert!(!choices.read(1, Some(1)));
+        offer.two_subtitles = true;
+        choices.offer(offer.clone());
+        assert!(choices.read(1, Some(1)));
+        assert!(choices.draws());
+        assert!(choices.read(1, Some(0)));
+        offer.subtitles.swap(0, 1);
+        choices.offer(offer);
+        assert_eq!(choices.text(1), Some(1));
     }
 
     #[test]

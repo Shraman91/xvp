@@ -311,10 +311,14 @@ export class Player {
         ? new Error('Unsupported ' + kind + ' track.')
         : new NeedsFFmpeg(kind + ' track')
     }
-    if (video) this.film = null
-    else {
+    if (video) {
+      this.film = null
+      media.services?.close()
+    } else {
       this.resetTrackMix()
       this.clearExternal()
+      next.services = media.services
+      next.subtitles = media.subtitles
     }
     this.media?.plan.free()
     this.media = next
@@ -517,6 +521,7 @@ export class Player {
     this.transport = undefined
     this.resetTrackMix()
     this.clearExternal()
+    this.media?.services?.close()
     this.media?.plan.free()
     this.media = undefined
     if (this.file && 'cache' in this.file) this.file.cache.close()
@@ -870,6 +875,11 @@ export class Player {
     }
     const next = this.media && nextDecoder(this.media, track)
     if (!next) return this.fail(usesFFmpeg() ? error : new NeedsFFmpeg('file', error))
+    if (track === 'video' && next.services) {
+      next.services.close()
+      next.services = undefined
+      next.subtitles = next.subtitles.filter((item) => !item.instreamId)
+    }
     this.media = next
     this.seek(this.position)
   }

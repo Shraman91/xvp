@@ -430,7 +430,12 @@ fn hls_subtitles(
             });
         }
     }
-    for (group, captions) in groups(variants).into_iter().enumerate() {
+    add_services(&mut tracks, groups(variants));
+    tracks
+}
+
+fn add_services(tracks: &mut Vec<text::Track>, groups: Vec<Arc<Vec<hls::ClosedCaption>>>) {
+    for (group, captions) in groups.into_iter().enumerate() {
         tracks.extend(captions.iter().map(|caption| text::Track {
             info: Subtitle {
                 label: caption.label.clone(),
@@ -447,7 +452,16 @@ fn hls_subtitles(
             source: None,
         }));
     }
-    tracks
+}
+
+fn dash_groups(periods: &[dash::Period]) -> Vec<Arc<Vec<hls::ClosedCaption>>> {
+    let mut groups = Vec::new();
+    for version in periods.first().into_iter().flat_map(|p| &p.video) {
+        if !version.captions.is_empty() && !groups.contains(&version.captions) {
+            groups.push(Arc::clone(&version.captions));
+        }
+    }
+    groups
 }
 
 fn dash_subtitles(periods: &mut [dash::Period], base: &str, origin: Time) -> Vec<text::Track> {
@@ -458,19 +472,19 @@ fn dash_subtitles(periods: &mut [dash::Period], base: &str, origin: Time) -> Vec
         let end = next.or(period.end).map_or(Time::MAX, |end| end - origin);
         let start = period.start - origin;
         for version in std::mem::take(&mut period.text) {
-            let mut bases = version.bases.iter();
-            let base = bases.try_fold(base.to_owned(), |base, next| address::follow(&base, next));
-            let (Some(format), Some(base)) = (Format::of(&version.mime), base) else {
+            let resolved = dash_routes(base, &version);
+            let (Some(format), Ok((address, routes))) = (Format::of(&version.mime), resolved)
+            else {
                 continue;
             };
             if version.segments.is_empty() {
                 continue;
             }
-            let part = Part {
+            let mut part = Part {
                 start,
                 mime: version.mime,
                 list: List::Dash {
-                    base,
+                    base: address,
                     index: Box::new(version.segments),
                     unread: None,
                     open: false,
@@ -488,6 +502,11 @@ fn dash_subtitles(periods: &mut [dash::Period], base: &str, origin: Time) -> Vec
                     .then_some(source)
             });
             if let Some(source) = sources.next() {
+                extend_routes(&mut source.media.routes, &routes);
+                // The next period can list the same servers in another order.
+                if let List::Dash { base, .. } = &mut part.list {
+                    base.clone_from(&source.media.routes[0].addresses[source.media.parts.len()]);
+                }
                 source.media.parts.push(part);
                 source.ends.push(end);
                 continue;
@@ -507,7 +526,7 @@ fn dash_subtitles(periods: &mut [dash::Period], base: &str, origin: Time) -> Vec
                     media: Rendition {
                         quality: Quality::default(),
                         parts: vec![part],
-                        routes: Vec::new(),
+                        routes,
                         route: 0,
                         absent: Vec::new(),
                     },
@@ -516,6 +535,7 @@ fn dash_subtitles(periods: &mut [dash::Period], base: &str, origin: Time) -> Vec
             });
         }
     }
+    add_services(&mut tracks, dash_groups(periods));
     tracks
 }
 
@@ -653,6 +673,7 @@ fn dash_lanes(
     plays: impl Fn(&String) -> bool,
     permits: impl Fn(u64) -> bool,
 ) -> Result<Lanes, Error> {
+    let services = dash_groups(&manifest.periods);
     for period in &mut manifest.periods {
         let pictures = !period.video.is_empty();
         period.video.retain(|r| permits(r.bandwidth));
@@ -678,11 +699,21 @@ fn dash_lanes(
         let mut order: Vec<_> = (0..video.len()).collect();
         sort_by_key(&mut order, |&at| video[at].bandwidth);
         let renditions = order.into_iter().map(|index| {
+            let captions = &manifest.periods[0].video[index].captions;
+            let group = services.iter().position(|g| g == captions).filter(|_| {
+                manifest
+                    .periods
+                    .iter()
+                    .all(|p| p.video[index].captions == *captions)
+            });
             let versions = manifest.periods.iter_mut().map(|period| {
                 let version = period.video.get_mut(index)?;
                 Some((period.start, version))
             });
-            assemble(base, origin, open, versions)
+            assemble(base, origin, open, versions).map(|mut video| {
+                video.quality.captions = group;
+                video
+            })
         });
         lanes.push((Track::Video, renditions.collect::<Result<_, _>>()?));
     }
@@ -753,6 +784,41 @@ pub(crate) fn keep_playable(
     Ok(())
 }
 
+fn dash_routes(base: &str, version: &dash::Rendition) -> Result<(String, Vec<Route>), Error> {
+    let resolve = |bases: &[String]| {
+        let mut bases = bases.iter();
+        bases.try_fold(base.to_owned(), |base, next| absolute(&base, next))
+    };
+    let address = resolve(&version.bases)?;
+    let mut routes = Vec::new();
+    for mirror in &version.mirrors {
+        let resolved = resolve(&mirror.bases);
+        if resolved.is_err() && Format::of(&version.mime).is_some() {
+            continue;
+        }
+        routes.push(Route {
+            pathway: mirror.name.clone(),
+            addresses: vec![resolved?],
+        });
+    }
+    if routes.is_empty() {
+        routes.push(Route {
+            pathway: String::new(),
+            addresses: vec![address.clone()],
+        });
+    }
+    Ok((address, routes))
+}
+
+fn extend_routes(whole: &mut [Route], routes: &[Route]) {
+    // A period that names no server like this one has only its own.
+    for route in whole {
+        let twin = routes.iter().find(|r| r.pathway == route.pathway);
+        let twin = twin.unwrap_or(&routes[0]);
+        route.addresses.extend(twin.addresses.iter().cloned());
+    }
+}
+
 /// Join the versions of one quality from every period.
 fn assemble<'a>(
     base: &str,
@@ -763,24 +829,7 @@ fn assemble<'a>(
     let mut whole: Option<Rendition> = None;
     for version in versions {
         let (start, version) = version.ok_or(missing(CHANGES))?;
-        let resolve = |bases: &[String]| {
-            let mut bases = bases.iter();
-            bases.try_fold(base.to_owned(), |base, next| absolute(&base, next))
-        };
-        let address = resolve(&version.bases)?;
-        let mut routes = Vec::new();
-        for mirror in &version.mirrors {
-            routes.push(Route {
-                pathway: mirror.name.clone(),
-                addresses: vec![resolve(&mirror.bases)?],
-            });
-        }
-        if routes.is_empty() {
-            routes.push(Route {
-                pathway: String::new(),
-                addresses: vec![address.clone()],
-            });
-        }
+        let (address, routes) = dash_routes(base, version)?;
         let part = Part {
             start: start - origin,
             mime: version.mime.clone(),
@@ -804,12 +853,7 @@ fn assemble<'a>(
             }
             whole.quality.shape = whole.quality.shape.common(version.shape);
             whole.parts.push(part);
-            // A period that names no server like this one has only its own.
-            for route in &mut whole.routes {
-                let twin = routes.iter().find(|r| r.pathway == route.pathway);
-                let twin = twin.unwrap_or(&routes[0]);
-                route.addresses.extend(twin.addresses.iter().cloned());
-            }
+            extend_routes(&mut whole.routes, &routes);
         } else {
             whole = Some(Rendition {
                 quality: Quality {
@@ -860,6 +904,51 @@ mod tests {
             channels: Some(channels),
             ..Shape::default()
         }
+    }
+
+    #[test]
+    fn dash_lists_the_services_in_the_picture_once_per_group() {
+        let xml = r#"<MPD mediaPresentationDuration="PT6S"><Period>
+            <AdaptationSet contentType="video" codecs="avc1">
+              <Accessibility schemeIdUri="urn:scte:dash:cc:cea-608:2015" value="CC1=eng;CC3=deu;CC5=bad"/>
+              <Accessibility schemeIdUri="urn:scte:dash:cc:cea-708:2015" value="2=lang:spa,er:1;2=lang:fra"/>
+              <SegmentTemplate duration="1" media="$Number$.m4s"/>
+              <Representation bandwidth="50000"/><Representation bandwidth="100000"/>
+            </AdaptationSet>
+            <AdaptationSet contentType="video" codecs="avc1">
+              <Representation bandwidth="200000"><SegmentTemplate duration="1" media="b$Number$.m4s"/></Representation>
+            </AdaptationSet>
+          </Period></MPD>"#;
+        let mut offer = Offer::Dash {
+            manifest: Box::new(dash::parse_at(xml, false, |_| None).unwrap()),
+            base: "https://media.test/".to_owned(),
+        };
+        let tracks = offer.subtitles(Time::ZERO);
+        let services: Vec<_> = tracks
+            .iter()
+            .map(|t| {
+                assert!(t.source.is_none());
+                let inside = t.info.inside.unwrap();
+                (
+                    inside.group,
+                    inside.service.instream_id(),
+                    t.info.language.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            services,
+            [
+                (0, "CC1".into(), "eng"),
+                (0, "CC3".into(), "deu"),
+                (0, "SERVICE2".into(), "spa")
+            ]
+        );
+        let lanes = offer
+            .lanes(Time::ZERO, |_| true, &Preferences::default())
+            .unwrap();
+        let groups: Vec<_> = lanes[0].1.iter().map(|r| r.quality.captions).collect();
+        assert_eq!(groups, [Some(0), Some(0), None]);
     }
 
     #[test]

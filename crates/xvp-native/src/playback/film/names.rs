@@ -134,8 +134,8 @@ pub fn quality(track: &Track) -> Quality {
 pub fn subtitle(track: &Track) -> Option<Subtitle> {
     let is_text = matches!(
         track.codec,
-        "mov_text" | "subrip" | "webvtt" | "ass" | "ssa" | "text"
-    );
+        "mov_text" | "subrip" | "webvtt" | "ass" | "ssa" | "text" | "eia_608"
+    ) || (track.codec == "dvb_teletext" && track.config.len() == 2);
     let wanted = track.kind == Kind::Text && (is_text || are_pictures(track.codec));
     wanted.then(|| Subtitle {
         label: track.title.clone(),
@@ -143,7 +143,7 @@ pub fn subtitle(track: &Track) -> Option<Subtitle> {
         codec: track.codec,
         forced: track.forced,
         making: Making::default(),
-        captions: track.hearing_impaired,
+        captions: track.hearing_impaired || track.codec == "eia_608",
         inside: None,
     })
 }
@@ -233,6 +233,15 @@ mod tests {
         let scattered = |t: &mut Track| t.packing = Packing::Transport(188);
         assert_eq!(name("mpeg2video", scattered), video("mpeg2video"));
         assert_eq!(name("subrip", |t| t.kind = Kind::Text), None);
+    }
+
+    #[test]
+    fn only_a_teletext_subtitle_page_is_offered() {
+        let mut text = track("dvb_teletext", |t| t.kind = Kind::Text);
+        text.config.clear();
+        assert!(subtitle(&text).is_none());
+        text.config = vec![0, 0x88];
+        assert_eq!(subtitle(&text).unwrap().codec, "dvb_teletext");
     }
 
     #[test]

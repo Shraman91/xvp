@@ -177,7 +177,7 @@ pub(super) struct Stream {
     formats: Formats,
     captions: Captions,
     /// The captions in the picture that the viewer reads.
-    inside: Option<Inside>,
+    inside: [Option<Inside>; 2],
     video: Vec<Quality>,
     audio: Vec<Quality>,
     subtitles: Vec<Subtitle>,
@@ -249,7 +249,7 @@ impl Stream {
             pictures: HashMap::new(),
             formats: Formats::default(),
             captions: captions::reader(),
-            inside: None,
+            inside: [None; 2],
             video: Vec::new(),
             audio: Vec::new(),
             subtitles: Vec::new(),
@@ -997,10 +997,16 @@ impl Stream {
 
     /// Show the captions of the picture, as far as they are known.
     fn caption(&self, out: &mut Outbox) {
-        if let Some(inside) = self.inside {
+        for (slot, &inside) in self.inside.iter().enumerate() {
+            let Some(inside) = inside else { continue };
             let (from, until) = (-Time::MAX, Time::MAX);
             let cues = Some(self.captions.cues(inside));
-            out.push(Act::Cues { from, until, cues });
+            out.push(Act::Cues {
+                second: slot == 1,
+                from,
+                until,
+                cues,
+            });
         }
     }
 
@@ -1029,7 +1035,17 @@ impl Stream {
                 self.subtitles = list;
                 self.news = true;
             }
-            Command::Cues { from, until, cues } => out.push(Act::Cues { from, until, cues }),
+            Command::Cues {
+                second,
+                from,
+                until,
+                cues,
+            } => out.push(Act::Cues {
+                second,
+                from,
+                until,
+                cues,
+            }),
             Command::Timeline {
                 start,
                 end,
@@ -1401,6 +1417,7 @@ impl Stream {
             pictures,
             sounds,
             subtitles: self.subtitles.clone(),
+            two_subtitles: true,
             missing: Vec::new(),
         })));
     }
@@ -1476,11 +1493,17 @@ impl Feed for Stream {
                     self.say(Event::Select { track, quality }, now, out);
                 }
             }
-            Input::Subtitle { choice, delay } => {
-                let chosen = choice.and_then(|choice| self.subtitles.get(choice));
-                self.inside = chosen.and_then(|subtitle| subtitle.inside);
+            Input::Subtitle { choice, delay } | Input::SecondSubtitle { choice, delay } => {
+                let second = matches!(input, Input::SecondSubtitle { .. });
+                self.inside[usize::from(second)] =
+                    choice.and_then(|i| self.subtitles.get(i)?.inside);
                 let track = choice;
-                self.say(Event::Subtitle { track, delay }, now, out);
+                let event = if second {
+                    Event::SecondSubtitle { track, delay }
+                } else {
+                    Event::Subtitle { track, delay }
+                };
+                self.say(event, now, out);
                 self.caption(out);
             }
             Input::Preview(at) => self.say(Event::Preview(at), now, out),

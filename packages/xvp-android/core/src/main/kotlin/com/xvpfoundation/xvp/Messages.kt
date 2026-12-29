@@ -2,6 +2,7 @@
 
 package com.xvpfoundation.xvp
 
+import android.graphics.Typeface
 import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -129,6 +130,7 @@ internal data class Opening(
     val date: Duration = Duration.ZERO,
     val clientData: ClientData? = null,
     val playsAds: Boolean = false,
+    val embeddedFonts: Boolean = false,
     val plays: Boolean = false,
     val rate: Double = 1.0,
     /** They stand in the [News.Offer] behind the subtitles of the media. */
@@ -290,13 +292,18 @@ internal sealed interface News {
         val sounds: List<Quality>,
         val subtitles: List<Subtitle>,
         val missing: List<Quality> = emptyList(),
+        val twoSubtitles: Boolean = false,
     ) : News
 
     /** This is chosen now, by its place in the [Offer]. */
     data class Chosen(override val item: Int, val lane: Lane, val choice: Int) : News
 
     /** These are to be seen from now on. */
-    data class Cues(override val item: Int, val cues: List<EngineCue>) : News
+    data class Cues(
+        override val item: Int,
+        val cues: List<EngineCue>,
+        val fonts: Map<String, Typeface> = emptyMap(),
+    ) : News
 
     /** The date at position zero, counted from 1970. */
     data class Date(override val item: Int, val date: Duration?) : News
@@ -337,6 +344,8 @@ internal sealed interface News {
 
     /** The picture of the film, as the file has it. */
     class Cover(override val item: Int, val image: ByteArray) : News
+
+    class Font(override val item: Int, val family: String, val bytes: ByteArray) : News
 
     /** The picture for the [Command.Preview] with this [number]. Null if there is none. */
     data class Preview(override val item: Int, val number: Int, val picture: Picture?) : News {
@@ -497,9 +506,32 @@ internal data class EngineCue(
     val isSecond: Boolean,
     /** What to show in place of a text. */
     val picture: Picture? = null,
+    val appearance: Appearance? = null,
 ) {
+    /** A single ASS frame. Sizes and distances are fractions of the video height. */
+    data class Appearance(
+        val size: Float,
+        val outline: Edge?,
+        val shadow: Edge?,
+        val opacity: Float = 1f,
+        val scaleX: Float = 1f,
+        val scaleY: Float = 1f,
+        val rotation: Float = 0f,
+        val karaoke: List<Syllable> = emptyList(),
+    )
+
+    data class Edge(val size: Float, val color: Int)
+
+    data class Syllable(val start: Int, val end: Int, val progress: Float, val secondary: Int, val outline: Boolean)
+
     /** The letters from [start] on up to the one before [end]. Each bit of [flags] is a look. */
-    data class Style(val start: Int, val end: Int, val flags: Int)
+    data class Style(
+        val start: Int,
+        val end: Int,
+        val flags: Int,
+        val color: Int? = null,
+        val family: String? = null,
+    )
 
     /** Numbers are parts of the picture, from 0 to 1. */
     data class Place(
@@ -538,6 +570,7 @@ internal data class EngineCue(
         val width: Double,
         val height: Double,
         val pixels: News.Preview.Pixels?,
+        val png: ByteArray? = null,
     )
 }
 
@@ -751,7 +784,7 @@ internal class MessageWriter {
             text(it.session)
             flag(it.inHeaders)
         }
-        flag(opening.playsAds)
+        byte((if (opening.playsAds) 1 else 0) or (if (opening.embeddedFonts) 2 else 0))
         flag(opening.plays)
         real(opening.rate)
         list(opening.scripts, ::script)
@@ -868,13 +901,14 @@ private class MessageReader(message: ByteArray) {
             2 -> News.Cancel(item, id = int())
             3 -> News.Status(item, number = int(), phase = choice(), attempt = int())
             4 -> News.Timeline(item, start = time(), end = time(), isLive = flag(), distance = time())
-            5 ->
+            5, 30 ->
                 News.Offer(
                     item,
                     pictures = list { quality() },
                     sounds = list { quality() },
                     subtitles = list { subtitle() },
                     missing = list { quality() },
+                    twoSubtitles = kind == 30,
                 )
             6 -> News.Chosen(item, lane = choice(), choice = int())
             7 -> News.Cues(item, cues = list { cue() })
@@ -945,6 +979,7 @@ private class MessageReader(message: ByteArray) {
                     title = maybe { text() },
                 )
             29 -> News.Session(item, data = list { sessionData() })
+            31 -> News.Font(item, family = text(), bytes = raw())
             else -> null
         }
     }
@@ -1004,26 +1039,63 @@ private class MessageReader(message: ByteArray) {
         return maybe { SessionData(id, language, uri = text(), isJson = !flag()) } ?: SessionData(id, language, value)
     }
 
-    private fun cue() =
-        EngineCue(
-            start = time(),
-            end = time(),
-            text = text(),
-            styles = list { EngineCue.Style(start = int(), end = int(), flags = byte()) },
-            place = maybe { place() },
-            picture = maybe { drawing() },
-            isSecond = flag(),
-        )
+    private fun cue(): EngineCue {
+        val start = time()
+        val end = time()
+        val text = text()
+        val styles = list {
+            val from = int()
+            val until = int()
+            val flags = byte()
+            EngineCue.Style(from, until, flags and 127, color = if (flags and 128 != 0) int() else null)
+        }
+        val place = maybe { place() }
+        val picture = maybe { drawing() }
+        val flags = byte()
+        var appearance: EngineCue.Appearance? = null
+        val combined =
+            if (flags and 2 == 0) styles
+            else {
+                val base = EngineCue.Style(0, text.length, byte(), color = int(), family = text())
+                appearance = appearance()
+                // A leading ASS override can also have contributed an inline style.
+                listOf(base) + styles.filterNot {
+                    (it.color == null || it.color == base.color) && (it.flags and base.flags) == it.flags
+                }
+            }
+        return EngineCue(start, end, text, combined, place, flags and 1 != 0, picture, appearance)
+    }
 
-    private fun drawing() =
-        EngineCue.Picture(
-            number = int(),
-            left = real(),
-            top = real(),
-            width = real(),
-            height = real(),
-            pixels = maybe { pixels() },
+    private fun appearance(): EngineCue.Appearance {
+        fun edge() = maybe { EngineCue.Edge(real().toFloat(), int()) }
+        val style = EngineCue.Appearance(real().toFloat(), edge(), edge())
+        if (!flag()) return style
+        return style.copy(
+            opacity = real().toFloat(),
+            scaleX = real().toFloat(),
+            scaleY = real().toFloat(),
+            rotation = real().toFloat(),
+            karaoke = list { EngineCue.Syllable(int(), int(), real().toFloat(), int(), flag()) },
         )
+    }
+
+    private fun drawing(): EngineCue.Picture {
+        val number = int()
+        val left = real()
+        val top = real()
+        val width = real()
+        val height = real()
+        val kind = byte()
+        return EngineCue.Picture(
+            number,
+            left,
+            top,
+            width,
+            height,
+            pixels = if (kind == 1) pixels() else null,
+            png = if (kind == 2) raw() else null,
+        )
+    }
 
     private fun pixels() = News.Preview.Pixels(width = int(), height = int(), raw())
 
