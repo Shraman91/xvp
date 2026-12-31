@@ -86,6 +86,57 @@ export function decorations(
 }
 
 type Group = { element: HTMLElement; cue: CaptionCue }
+type Rect = { left: number; top: number; right: number; bottom: number }
+
+const GAP = 1
+
+const overlap = (start: number, end: number) => (end - start > 1e-6 ? end - start : 0)
+
+/** Pick the vertical offset in `[minTop, maxTop]` nearest to `blockTop` that keeps the
+ * second block clear of primary obstacles when room permits. */
+export function placeSecondBlock(
+  blockTop: number,
+  blockHeight: number,
+  blockLeft: number,
+  blockRight: number,
+  minTop: number,
+  maxTop: number,
+  obstacles: readonly Rect[],
+) {
+  const upper = Math.max(minTop, maxTop)
+  const clamp = (y: number) => Math.min(upper, Math.max(minTop, y))
+  const target = clamp(blockTop)
+  const blockers = obstacles.filter((o) => {
+    const span = Math.min(blockRight, o.right) - Math.max(blockLeft, o.left)
+    return span > Math.min(blockRight - blockLeft, o.right - o.left) / 1024
+  })
+  if (!blockers.length) return target
+  const candidates = [target, minTop, upper]
+  for (const o of blockers)
+    candidates.push(o.top - GAP - blockHeight, o.bottom + GAP, o.top - blockHeight, o.bottom)
+  let best = target
+  let [bestActual, bestBuffered, bestDist] = [Infinity, Infinity, Infinity]
+  for (const raw of candidates) {
+    const y = clamp(raw)
+    let actual = 0
+    let buffered = 0
+    for (const o of blockers) {
+      const span = Math.min(blockRight, o.right) - Math.max(blockLeft, o.left)
+      actual += overlap(Math.max(y, o.top), Math.min(y + blockHeight, o.bottom)) * span
+      buffered +=
+        overlap(Math.max(y, o.top - GAP), Math.min(y + blockHeight, o.bottom + GAP)) * span
+    }
+    const dist = Math.abs(y - target)
+    if (
+      actual < bestActual ||
+      (actual === bestActual &&
+        (buffered < bestBuffered || (buffered === bestBuffered && dist < bestDist)))
+    ) {
+      ;[best, bestActual, bestBuffered, bestDist] = [y, actual, buffered, dist]
+    }
+  }
+  return best
+}
 
 // Measure only after the browser has shaped and wrapped the text. Recompute
 // from authored anchors on every resize, never from a previous displacement.
@@ -94,6 +145,8 @@ function layout(
   plane: HTMLElement,
   dialogue: HTMLElement[],
   groups: Group[],
+  second: HTMLElement[] = [],
+  secondTop?: number,
 ) {
   const picture = plane.getBoundingClientRect()
   const viewport = overlay.getBoundingClientRect()
@@ -103,43 +156,90 @@ function layout(
   const height = Math.min(picture.bottom, viewport.bottom) - top
   if (width <= 0 || height <= 0) return
 
+  const custom = secondTop !== undefined && second.length > 0
+  const obstacles: Rect[] = []
   const rows = new Float64Array((dialogue.length + groups.length) * 5)
+  const sizes: [number, number][] = []
   let offset = 0
   for (const element of dialogue) {
     const r = element.getBoundingClientRect()
     rows.set([r.left - left, r.top - top, r.width, r.height, 0], offset)
+    if (custom)
+      obstacles.push({
+        left: r.left - left,
+        top: r.top - top,
+        right: r.right - left,
+        bottom: r.bottom - top,
+      })
     offset += 5
   }
-  for (const { element, cue } of groups) {
-    const r = element.getBoundingClientRect()
-    let x = picture.left - left + cue.x! * picture.width - cue.anchorX! * r.width
-    let y = picture.top - top + cue.y! * picture.height - cue.anchorY! * r.height
-    if (cue.line !== undefined) {
-      // Rust anchors the first and last lines to opposite edges. Advance
-      // by the line box, independent of wrapping or the number of spans.
-      // The serialized CSS value can differ from layout by a fraction of
-      // a pixel. Use the actual extent so adjacent rows touch without overlap.
-      const extent = cue.vertical ? r.width : r.height
-      const nominal = parseFloat(getComputedStyle(element).lineHeight)
-      const count = nominal > 0 ? Math.max(1, Math.round(extent / nominal)) : 1
-      const step = extent / count
-      const shift = (cue.line < 0 ? cue.line + 1 : cue.line) * step
-      // Start at the visible edge. Clamping only the outermost line after
-      // placement would push it into its neighbour when the picture is cropped.
-      if (cue.vertical) x = cue.x! * (width - r.width) + (cue.vertical === 'rl' ? -shift : shift)
-      else y = cue.y! * (height - r.height) + shift
+  if (groups.length) {
+    for (const { element, cue } of groups) {
+      const r = element.getBoundingClientRect()
+      let x = picture.left - left + cue.x! * picture.width - cue.anchorX! * r.width
+      let y = picture.top - top + cue.y! * picture.height - cue.anchorY! * r.height
+      if (cue.line !== undefined) {
+        // Rust anchors the first and last lines to opposite edges. Advance
+        // by the line box, independent of wrapping or the number of spans.
+        // The serialized CSS value can differ from layout by a fraction of
+        // a pixel. Use the actual extent so adjacent rows touch without overlap.
+        const extent = cue.vertical ? r.width : r.height
+        const nominal = parseFloat(getComputedStyle(element).lineHeight)
+        const count = nominal > 0 ? Math.max(1, Math.round(extent / nominal)) : 1
+        const step = extent / count
+        const shift = (cue.line < 0 ? cue.line + 1 : cue.line) * step
+        // Start at the visible edge. Clamping only the outermost line after
+        // placement would push it into its neighbour when the picture is cropped.
+        if (cue.vertical) x = cue.x! * (width - r.width) + (cue.vertical === 'rl' ? -shift : shift)
+        else y = cue.y! * (height - r.height) + shift
+      }
+      sizes.push([r.width, r.height])
+      rows.set([x, y, r.width, r.height, cue.vertical === 'rl' ? -2 : cue.vertical ? 2 : 1], offset)
+      offset += 5
     }
-    rows.set([x, y, r.width, r.height, cue.vertical === 'rl' ? -2 : cue.vertical ? 2 : 1], offset)
-    offset += 5
+    const positions = position_captions(width, height, rows)
+    if (positions) {
+      // Only translation changes. It cannot change an observed box's dimensions.
+      offset = dialogue.length * 2
+      for (let i = 0; i < groups.length; i++) {
+        const px = positions[offset++]!
+        const py = positions[offset++]!
+        const x = (px + left - picture.left) / picture.width
+        const y = (py + top - picture.top) / picture.height
+        groups[i]!.element.style.translate = `${100 * x}cqw ${100 * y}cqh`
+        if (custom)
+          obstacles.push({ left: px, top: py, right: px + sizes[i]![0], bottom: py + sizes[i]![1] })
+      }
+    } else if (!custom) return
   }
-  const positions = position_captions(width, height, rows)
-  if (!positions) return
-  // Only translation changes. It cannot change an observed box's dimensions.
-  offset = dialogue.length * 2
-  for (const { element } of groups) {
-    const x = (positions[offset++]! + left - picture.left) / picture.width
-    const y = (positions[offset++]! + top - picture.top) / picture.height
-    element.style.translate = `${100 * x}cqw ${100 * y}cqh`
+  if (!custom) return
+  let blockLeft = Infinity
+  let blockRight = -Infinity
+  let blockHeight = GAP * (second.length - 1)
+  const heights = second.map((element) => {
+    const r = element.getBoundingClientRect()
+    blockLeft = Math.min(blockLeft, r.left - left)
+    blockRight = Math.max(blockRight, r.right - left)
+    blockHeight += r.height
+    return r.height
+  })
+  const computed = getComputedStyle(overlay)
+  const minTop = Math.max(0, viewport.top + (parseFloat(computed.paddingTop) || 0) - top)
+  const maxTop =
+    Math.min(height, viewport.bottom - (parseFloat(computed.paddingBottom) || 0) - top) -
+    blockHeight
+  let y = placeSecondBlock(
+    secondTop * height,
+    blockHeight,
+    blockLeft,
+    blockRight,
+    minTop,
+    maxTop,
+    obstacles,
+  )
+  for (let i = 0; i < second.length; i++) {
+    second[i]!.style.translate = `0 ${y + top - viewport.top}px`
+    y += heights[i]! + GAP
   }
 }
 
@@ -150,11 +250,23 @@ export function renderCues(
   cues: CaptionCue[],
   fonts: WeakMap<CaptionCue, string>,
   announcements?: HTMLElement,
+  secondTop?: number,
 ) {
   const fragment = document.createDocumentFragment()
   const groups = new Map<string, Group>()
   const dialogue: HTMLElement[] = []
+  const fixed: HTMLElement[] = []
+  const second: HTMLElement[] = []
   let plane: HTMLElement | undefined
+  const makePlane = () => {
+    const viewport = document.createElement('div')
+    viewport.style.cssText = 'position:absolute;inset:0;container-type:size'
+    const node = viewport.appendChild(document.createElement('div'))
+    node.style.cssText =
+      'position:absolute;left:50%;top:50%;translate:-50% -50%;container-type:size'
+    fragment.append(viewport)
+    return node
+  }
   for (const cue of cues) {
     const box = document.createElement('span')
     box.dir = 'auto'
@@ -196,20 +308,15 @@ export function renderCues(
       box.style.order = '-1'
       box.style.fontSize = '0.85em'
       box.setAttribute('aria-hidden', 'true')
+      second.push(box)
     }
     if (cue.secondary || cue.x === undefined) {
+      if (!cue.secondary) fixed.push(box)
       dialogue.push(box)
       fragment.append(box)
       continue
     }
-    if (!plane) {
-      const viewport = document.createElement('div')
-      viewport.style.cssText = 'position:absolute;inset:0;container-type:size'
-      plane = viewport.appendChild(document.createElement('div'))
-      plane.style.cssText =
-        'position:absolute;left:50%;top:50%;translate:-50% -50%;container-type:size'
-      fragment.append(viewport)
-    }
+    plane ??= makePlane()
     const { x, y = 0, anchorX = 0, anchorY = 0, vertical, size, align, region } = cue
     const key = [x, y, anchorX, anchorY, vertical, size, region?.index, cue.line].join('/')
     let group = groups.get(key)?.element
@@ -232,6 +339,13 @@ export function renderCues(
     box.style.maxInlineSize = '100%'
     box.style.textAlign = align ?? 'center'
     group.append(box)
+  }
+  const customSecond = secondTop !== undefined && second.length > 0
+  if (customSecond) {
+    plane ??= makePlane()
+    for (const box of second)
+      box.style.cssText +=
+        ';position:absolute;top:0;left:0;right:0;margin-inline:auto;inline-size:fit-content'
   }
   // The content box excludes the controls. Leave room for both languages at
   // large text sizes, including the 1px gaps between adjacent boxes.
@@ -263,13 +377,19 @@ export function renderCues(
   if (!plane) return
   const picture = plane
   const boxes = Array.from(groups.values())
-  const observer = new ResizeObserver(() => layout(overlay, picture, dialogue, boxes))
+  const primary = customSecond ? fixed : dialogue
+  let currentTop = secondTop
+  const place = (nextTop = currentTop) => {
+    currentTop = nextTop
+    layout(overlay, picture, primary, boxes, second, currentTop)
+  }
+  const observer = new ResizeObserver(() => place())
   // The overlay's content size also tracks the inset above the controls.
   observer.observe(overlay)
   observer.observe(plane)
   for (const element of dialogue) observer.observe(element)
   for (const { element } of boxes) observer.observe(element)
-  return { plane, observer }
+  return { plane, observer, place }
 }
 
 /** Use intrinsic dimensions, independent of the player's CSS pixel size. */

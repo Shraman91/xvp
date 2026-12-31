@@ -611,3 +611,138 @@ test('TTML regions follow the fitted picture, alignment and replacement', async 
   await page.keyboard.press('ArrowRight')
   await expect(overlay).toBeEmpty()
 })
+
+test('second subtitle position moves immediately while paused, avoids collisions and resets', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.locator('#stats').click()
+  await expect(page.locator('#state')).toHaveText('paused')
+  const host = page.locator('xvp-player')
+  const overlay = page.locator('[data-xvp-captions]')
+  const read = () =>
+    overlay.evaluate((box) => {
+      const spans = [...box.querySelectorAll('span')]
+      const pic = (box.querySelector('[data-fit]') ?? box).getBoundingClientRect()
+      const area = box.getBoundingClientRect()
+      const pad = parseFloat(getComputedStyle(box).paddingBottom) || 0
+      const rect = (el) => {
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return {
+          top: r.top - pic.top,
+          bottom: r.bottom - pic.top,
+          size: getComputedStyle(el).fontSize,
+        }
+      }
+      return {
+        primary: rect(spans.find((s) => !s.hasAttribute('aria-hidden'))),
+        second: rect(spans.find((s) => s.hasAttribute('aria-hidden'))),
+        height: pic.height,
+        safeBottom: Math.min(pic.bottom, area.bottom - pad) - pic.top,
+      }
+    })
+  const setStyle = (style) =>
+    host.evaluate(({ player }, next) => player.subtitles.setStyle(next), style)
+  const times = () =>
+    host.evaluate(({ player }) =>
+      player.playback.activeCues.map((c) => [c.secondary, c.start, c.end]),
+    )
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.select(null)
+    subtitles.setStyle({ size: 22 })
+    subtitles.load('WEBVTT\n\n00:00.000 --> 00:20.000\nFirst line one\nFirst line two')
+    subtitles.loadSecond('WEBVTT\n\n00:00.000 --> 00:20.000\nSecond line one\nSecond line two')
+  })
+  await expect(overlay.locator('span')).toHaveCount(2)
+  const auto = await read()
+  const cuesBefore = await times()
+  expect(auto.second.bottom).toBeLessThanOrEqual(auto.primary.top)
+  for (const bad of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY])
+    await expect(setStyle({ size: 22, secondTop: bad })).rejects.toThrow()
+  expect(await read()).toEqual(auto)
+
+  await setStyle({ size: 22, secondTop: 0.15 })
+  const placed = await read()
+  expect(await times()).toEqual(cuesBefore)
+  expect(Math.abs(placed.second.top - 0.15 * placed.height)).toBeLessThan(1.5)
+  expect(Math.abs(placed.primary.top - auto.primary.top)).toBeLessThan(0.5)
+  expect(placed.primary.size).toBe(auto.primary.size)
+  expect(placed.second.size).toBe(auto.second.size)
+  expect(placed.second.bottom).toBeLessThanOrEqual(placed.primary.top)
+
+  await setStyle({ size: 22, secondTop: 0 })
+  expect(Math.abs((await read()).second.top)).toBeLessThan(1.5)
+  await setStyle({ size: 22, secondTop: 1 })
+  const atOne = await read()
+  expect(atOne.second.bottom).toBeLessThanOrEqual(atOne.primary.top)
+  expect(atOne.second.bottom).toBeLessThanOrEqual(atOne.safeBottom + 0.5)
+
+  await setStyle({ size: 22, secondTop: 0.55 })
+  await overlay.evaluate((box) => box.style.setProperty('--xvp-caption-inset', '220px'))
+  await expect
+    .poll(async () => {
+      const s = await read()
+      return s.second.bottom <= s.primary.top && s.primary.bottom <= s.safeBottom + 1
+    })
+    .toBe(true)
+  await overlay.evaluate((box) => box.style.removeProperty('--xvp-caption-inset'))
+  await expect
+    .poll(async () => {
+      const s = await read()
+      return Math.abs(s.second.top - 0.55 * s.height)
+    })
+    .toBeLessThan(1.5)
+
+  await host.evaluate((el) => Object.assign(el.style, { width: '480px', height: '180px' }))
+  await expect
+    .poll(async () => {
+      const s = await read()
+      return s.second.bottom <= s.primary.top && s.second.top >= -0.5
+    })
+    .toBe(true)
+  await host.evaluate((el) => Object.assign(el.style, { width: '', height: '' }))
+  await expect
+    .poll(async () => {
+      const s = await read()
+      return Math.abs(s.second.top - 0.55 * s.height)
+    })
+    .toBeLessThan(1.5)
+
+  await setStyle({ size: 22 })
+  const reset = await read()
+  expect(Math.abs(reset.second.top - auto.second.top)).toBeLessThan(1)
+  expect(Math.abs(reset.primary.top - auto.primary.top)).toBeLessThan(0.5)
+
+  await host.evaluate(({ player: { subtitles } }) => {
+    subtitles.selectSecond(null)
+    subtitles.load('WEBVTT\n\n00:00.000 --> 00:20.000 line:20% position:50% size:60%\nFixed cue')
+  })
+  await expect(overlay.locator('span')).toHaveCount(1)
+  const fixedBefore = await read()
+  await setStyle({ size: 22, secondTop: 0.2 })
+  expect((await read()).primary.top).toBeCloseTo(fixedBefore.primary.top, 0)
+  await host.evaluate(({ player: { subtitles } }) =>
+    subtitles.loadSecond('WEBVTT\n\n00:00.000 --> 00:20.000\nSecond text'),
+  )
+  await expect(overlay.locator('span')).toHaveCount(2)
+  const both = await read()
+  expect(Math.abs(both.primary.top - fixedBefore.primary.top)).toBeLessThan(1)
+  expect(
+    both.second.top >= both.primary.bottom - 0.5 || both.second.bottom <= both.primary.top + 0.5,
+  ).toBe(true)
+
+  await host.evaluate(
+    ({ player: { subtitles } }, bytes) => {
+      subtitles.selectSecond(null)
+      subtitles.load(Uint8Array.from(bytes))
+    },
+    [...displaySet(0, true)],
+  )
+  const picture = page.locator('[data-xvp-bitmap]')
+  await expect(picture).toBeVisible()
+  const bitmapBefore = await picture.boundingBox()
+  await setStyle({ size: 22, secondTop: 0.1 })
+  expect(await picture.boundingBox()).toEqual(bitmapBefore)
+  await setStyle({})
+})

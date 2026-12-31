@@ -31,6 +31,9 @@ export class Captions {
   private authored = false
   private animated = false
   private embeddedFonts = false
+  private secondTop?: number
+  private relayout = false
+  private video?: HTMLVideoElement
   private prior?: CaptionTimeline
   private other?: Captions
   private track?: SubtitleTrack
@@ -75,11 +78,14 @@ export class Captions {
       background = 'rgba(0,0,0,.8)',
       announce = false,
       hidden = false,
+      secondTop,
     } = options
     if (typeof size === 'string') {
       if (!CSS.supports('font-size', size)) throw new RangeError('Unknown caption size.')
     } else if (!Number.isFinite(size) || size < 8 || size > 120)
       throw new RangeError('Caption size must be 8–120 pixels.')
+    if (secondTop !== undefined && (!Number.isFinite(secondTop) || secondTop < 0 || secondTop > 1))
+      throw new RangeError('Second subtitle position must be 0–1.')
     this.overlay.style.fontFamily = font
     this.overlay.style.fontSize = typeof size === 'string' ? size : size + 'px'
     this.overlay.style.color = color
@@ -126,7 +132,26 @@ export class Captions {
     if (switching) this.updateAnnouncements()
     const authored = options.authored === true
     const fonts = authored && options.embeddedFonts === true
-    if (this.authored === authored && this.embeddedFonts === fonts) return
+    const moved = this.secondTop !== secondTop
+    const restyled = this.authored !== authored || this.embeddedFonts !== fonts
+    const hasSecond = this.cues.some((cue) => cue.secondary)
+    if (!restyled && !moved) {
+      if (this.secondTop !== undefined && this.layout && hasSecond) {
+        this.layout.place(this.secondTop)
+        this.wake()
+      }
+      return
+    }
+    const hadTop = this.secondTop !== undefined
+    this.secondTop = secondTop
+    if (!restyled) {
+      if (hasSecond) {
+        if (hadTop && secondTop !== undefined && this.layout) this.layout.place(secondTop)
+        else this.render()
+        this.wake()
+      }
+      return
+    }
     this.other?.style({ authored, embeddedFonts: fonts })
     this.authored = authored
     const reload =
@@ -135,9 +160,14 @@ export class Captions {
     if (!fonts) this.fonts.clear()
     if (reload) this.restart(this.time + this.offset)
     this.dirty = true
+    if (moved) this.relayout = true
     // Remove an opted-out alias from both the DOM and active cue snapshot
     // before returning. The script itself is independent of the font data.
-    if (!fonts && !this.reader) this.update(this.time + this.offset)
+    if (!fonts && !this.reader) this.update(this.time + this.offset, this.video)
+    else if (moved && hasSecond) {
+      if (hadTop && secondTop !== undefined && this.layout) this.layout.place(secondTop)
+      else this.render()
+    }
     this.wake()
   }
 
@@ -452,6 +482,7 @@ export class Captions {
 
   update(position: number, video?: HTMLVideoElement) {
     const { secondary, destination = this.overlay } = this
+    if (!secondary) this.video = video
     if (this.other) {
       const { active, images } = this.other
       this.other.update(position, video)
@@ -597,6 +628,7 @@ export class Captions {
       this.imsc.update(images, destination, video ?? this.files.canvas)
     }
     if (
+      !this.relayout &&
       this.cues.length === cues.length &&
       cues.every((cue, i) => {
         const old = this.cues[i]!
@@ -637,17 +669,32 @@ export class Captions {
       })
     )
       return
+    this.relayout = false
     this.cues = cues
     if (secondary) return
+    this.render()
+  }
+
+  private render() {
     this.layout?.observer.disconnect()
-    this.layout = renderCues(this.overlay, cues, this.aliases, this.announcements)
+    this.layout = renderCues(
+      this.overlay,
+      this.cues,
+      this.aliases,
+      this.announcements,
+      this.secondTop,
+    )
     this.updateAnnouncements()
+    const picture = this.video ?? this.files.canvas
     for (const language of [this, this.other]) {
       language?.bitmaps?.attach(this.overlay, this.files.canvas)
-      language?.disc?.attach(this.overlay, video ?? this.files.canvas)
-      language?.imsc?.attach(this.overlay, video ?? this.files.canvas)
+      language?.disc?.attach(this.overlay, picture)
+      language?.imsc?.attach(this.overlay, picture)
     }
-    if (this.layout) fitCues(this.layout.plane, video ?? this.files.canvas)
+    if (this.layout) {
+      fitCues(this.layout.plane, picture)
+      this.layout.place()
+    }
   }
 
   reset(reason?: DOMException) {
