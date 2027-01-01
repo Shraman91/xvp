@@ -34,6 +34,7 @@ export class Captions {
   private secondTop?: number
   private relayout = false
   private video?: HTMLVideoElement
+  private imageKey = ''
   private prior?: CaptionTimeline
   private other?: Captions
   private track?: SubtitleTrack
@@ -66,7 +67,7 @@ export class Captions {
     // Keep distinct dialogue boxes separated even when the browser
     // rounds adjacent fractional edges in opposite directions.
     this.overlay.style.cssText =
-      'position:absolute;inset:0;pointer-events:none;overflow:hidden;isolation:isolate;display:flex;flex-direction:column;row-gap:1px;justify-content:end;align-items:center;padding-bottom:max(var(--xvp-caption-inset,6%),var(--xvp-bitmap-inset,0px));text-align:center;white-space:pre-line;overflow-wrap:anywhere;line-height:1.35'
+      'position:absolute;inset:0;pointer-events:none;overflow:hidden;isolation:isolate;display:flex;flex-direction:column;row-gap:1px;justify-content:end;align-items:center;padding-top:var(--xvp-caption-top-inset,0px);padding-bottom:max(var(--xvp-caption-inset,6%),var(--xvp-bitmap-inset,0px));text-align:center;white-space:pre-line;overflow-wrap:anywhere;line-height:1.35'
     this.style({})
   }
 
@@ -132,22 +133,18 @@ export class Captions {
     if (switching) this.updateAnnouncements()
     const authored = options.authored === true
     const fonts = authored && options.embeddedFonts === true
-    const moved = this.secondTop !== secondTop
     const restyled = this.authored !== authored || this.embeddedFonts !== fonts
-    const hasSecond = this.cues.some((cue) => cue.secondary)
-    if (!restyled && !moved) {
-      if (this.secondTop !== undefined && this.layout && hasSecond) {
-        this.layout.place(this.secondTop)
-        this.wake()
-      }
-      return
-    }
+    const moved = this.secondTop !== secondTop
     const hadTop = this.secondTop !== undefined
+    const hasSecond = this.cues.some((cue) => cue.secondary)
     this.secondTop = secondTop
+    const place = () =>
+      hadTop && secondTop !== undefined && this.layout
+        ? this.layout.place(secondTop)
+        : this.render()
     if (!restyled) {
-      if (hasSecond) {
-        if (hadTop && secondTop !== undefined && this.layout) this.layout.place(secondTop)
-        else this.render()
+      if ((moved || secondTop !== undefined) && hasSecond) {
+        place()
         this.wake()
       }
       return
@@ -164,10 +161,7 @@ export class Captions {
     // Remove an opted-out alias from both the DOM and active cue snapshot
     // before returning. The script itself is independent of the font data.
     if (!fonts && !this.reader) this.update(this.time + this.offset, this.video)
-    else if (moved && hasSecond) {
-      if (hadTop && secondTop !== undefined && this.layout) this.layout.place(secondTop)
-      else this.render()
-    }
+    else if (moved && hasSecond) place()
     this.wake()
   }
 
@@ -563,6 +557,7 @@ export class Captions {
     }
     this.disc?.update(this.time, destination, video ?? this.files.canvas)
     this.imsc?.attach(destination, video ?? this.files.canvas)
+    this.syncImages(secondary)
     const changed = this.external?.update(this.time)
     const selected = this.segment ?? this.prior ?? this.embedded
     const packets = selected?.update(this.time)
@@ -626,6 +621,7 @@ export class Captions {
       this.images = images.length ? images : undefined
       this.imsc ??= new ImscPictures(this.wake, secondary)
       this.imsc.update(images, destination, video ?? this.files.canvas)
+      this.syncImages(secondary)
     }
     if (
       !this.relayout &&
@@ -691,9 +687,19 @@ export class Captions {
       language?.disc?.attach(this.overlay, picture)
       language?.imsc?.attach(this.overlay, picture)
     }
-    if (this.layout) {
-      fitCues(this.layout.plane, picture)
-      this.layout.place()
+    if (this.layout) fitCues(this.layout.plane, picture)
+    this.syncImages(false, false)
+  }
+
+  private syncImages(secondary: boolean, place = true) {
+    if (secondary || this.secondTop === undefined || !this.layout) return
+    if (!this.bitmaps && !this.disc && !this.imsc) return
+    const key = [...this.overlay.querySelectorAll<HTMLElement>('[data-xvp-image-layer="0"] canvas')]
+      .map((c) => c.style.cssText)
+      .join()
+    if (key !== this.imageKey) {
+      this.imageKey = key
+      if (place) this.layout.place()
     }
   }
 
