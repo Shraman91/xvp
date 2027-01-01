@@ -694,10 +694,8 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   expect(placed.second.bottom).toBeLessThanOrEqual(placed.primary.top)
   await at(0)
   await wait(topClear)
-  await stage.evaluate((el) => {
-    el.classList.remove('fresh')
-    el.classList.add('shown', 'headed', 'touch')
-  })
+  await stage.evaluate((el) => el.classList.remove('fresh'))
+  await stage.evaluate((el) => el.classList.add('shown', 'headed', 'touch'))
   await wait(topClear)
   await stage.evaluate((el) => el.classList.remove('shown', 'headed', 'touch'))
   await waitRead((s) => near(s.second.top, 0))
@@ -716,46 +714,49 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   await at(0.3)
   await waitRead((s) => near(s.second.top / s.height, 0.3, 0.01))
   await css(host, { transform: '', transformOrigin: '' })
+  const pic = (s) => host.evaluate(({ player }, v) => player.picture.setStyle(v), s)
+  const centered = (s) => near(s.picTop - s.areaTop, (s.areaHeight - s.height) / 2, 1)
   await css(host, { width: '500px', height: '697px' })
-  await host.evaluate((el) => el.player.picture.setStyle({ rotation: 90 }))
+  await pic({ rotation: 90 })
   await at(0.1)
-  await waitRead(
-    (s) =>
-      s.height > 400 &&
-      near(s.picTop - s.areaTop, (s.areaHeight - s.height) / 2, 1) &&
-      near(s.second.top, 0.1 * s.height, 2),
-  )
-  await host.evaluate((el) => el.player.picture.setStyle({}))
+  await waitRead((s) => s.height > 400 && centered(s) && near(s.second.top, 0.1 * s.height, 2))
+  await pic({})
   await css(host, { width: '', height: '' })
   await at()
-  await waitRead(
-    (s) => near(s.second.top, auto.second.top, 1) && near(s.primary.top, auto.primary.top, 0.5),
-  )
+  const [ay, ap] = [auto.second.top, auto.primary.top]
+  await waitRead((s) => near(s.second.top, ay, 1) && near(s.primary.top, ap, 0.5))
+  const ass = (text) =>
+    `[Script Info]\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment\nStyle: Main,sans-serif,18,&H00FFFFFF,2\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:20.00,Main,,0,0,0,,${text}`
   await at(0, { authored: true })
-  await load(
-    undefined,
-    '[Script Info]\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Alignment\nStyle: Main,sans-serif,18,&H00FFFFFF,2\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:20.00,Main,,0,0,0,,{\\fad(1,1)\\fscy200}Scaled',
-  )
+  await load(undefined, ass('{\\fad(1,1)\\fscy200}Scaled'))
   await waitRead((s) => near(s.second.top, s.padTop))
+  await load(ass('{\\pos(192,180)\\fscy200}Primary'), vtt('Second text'))
+  await at(0.4, { authored: true })
+  await waitRead((s) => !!s.second && apart(s.second, s.primary))
+  await css(host, { width: '640px', height: '480px' })
+  await pic({ panY: 0.25 })
+  await load(vtt('Primary'), vtt('Second text'))
+  await at(0)
+  await waitRead((s) => near(s.second.top + s.picTop - s.areaTop, 180, 2))
+  await pic({})
+  await css(host, { width: '', height: '' })
   await at()
   await load('WEBVTT\n\n00:00.000 --> 00:20.000 line:20% position:50% size:60%\nFixed cue', null)
   await expect(overlay.locator('span')).toHaveCount(1)
-  const fixed = await read()
+  const fixed = (await read()).primary.top
   await at(0.2)
-  expect((await read()).primary.top).toBeCloseTo(fixed.primary.top, 0)
+  expect((await read()).primary.top).toBeCloseTo(fixed, 0)
   await load(undefined, vtt('Second text'))
-  await waitRead(
-    (s) => !!s.second && near(s.primary.top, fixed.primary.top, 1) && apart(s.second, s.primary),
-  )
+  await waitRead((s) => !!s.second && near(s.primary.top, fixed, 1) && apart(s.second, s.primary))
   const topSup = Buffer.from(displaySet(0, true))
   for (let i = 0; i < topSup.length - 3; i++)
     if (topSup[i] === 1 && topSup[i + 1] === 44 && topSup[i + 2] === 1 && topSup[i + 3] === 134)
       [topSup[i + 2], topSup[i + 3]] = [0, 40]
   await load([...topSup], null)
   await expect(page.locator('[data-xvp-bitmap]')).toBeVisible()
-  const imgBefore = (await read()).img
+  const imgTop = (await read()).img.top
   await at(0.08)
   await load(undefined, vtt('Second text'))
-  await waitRead((s) => !!s.second && near(s.img.top, imgBefore.top, 0.5) && apart(s.second, s.img))
+  await waitRead((s) => !!s.second && near(s.img.top, imgTop, 0.5) && apart(s.second, s.img))
   await style({})
 })

@@ -89,6 +89,7 @@ type Group = { element: HTMLElement; cue: CaptionCue }
 type Rect = { left: number; top: number; right: number; bottom: number }
 const GAP = 1
 const overlap = (a: number, b: number) => (b - a > 1e-6 ? b - a : 0)
+const mediaMap = new WeakMap<HTMLElement, HTMLVideoElement | HTMLCanvasElement>()
 
 /** Pick the vertical offset in `[minTop, maxTop]` nearest to `blockTop` clear of obstacles. */
 export function placeSecondBlock(
@@ -145,21 +146,25 @@ function layout(
   const height = Math.min(picture.bottom, viewport.bottom) - top
   if (width <= 0 || height <= 0) return
 
-  const [scaleX, scaleY] = [
-    overlay.clientWidth > 0 ? viewport.width / overlay.clientWidth : 1,
-    overlay.clientHeight > 0 ? viewport.height / overlay.clientHeight : 1,
-  ]
+  const scaleX = overlay.clientWidth > 0 ? viewport.width / overlay.clientWidth : 1
+  const scaleY = overlay.clientHeight > 0 ? viewport.height / overlay.clientHeight : 1
   const custom = secondTop !== undefined && second.length > 0
   const obstacles: Rect[] = []
-  const add = (l: number, t: number, r: number, b: number) =>
-    obstacles.push({ left: l / scaleX, top: t / scaleY, right: r / scaleX, bottom: b / scaleY })
+  const add = (r: DOMRect) =>
+    r.width > 0 &&
+    r.height > 0 &&
+    obstacles.push({
+      left: (r.left - viewport.left) / scaleX,
+      top: (r.top - viewport.top) / scaleY,
+      right: (r.right - viewport.left) / scaleX,
+      bottom: (r.bottom - viewport.top) / scaleY,
+    })
   const rows = new Float64Array((dialogue.length + groups.length) * 5)
-  const sizes: [number, number][] = []
   let offset = 0
   for (const element of dialogue) {
     const r = element.getBoundingClientRect()
     rows.set([r.left - left, r.top - top, r.width, r.height, 0], offset)
-    if (custom) add(r.left - left, r.top - top, r.right - left, r.bottom - top)
+    if (custom) add(r)
     offset += 5
   }
   for (const { element, cue } of groups) {
@@ -181,7 +186,6 @@ function layout(
       if (cue.vertical) x = cue.x! * (width - r.width) + (cue.vertical === 'rl' ? -shift : shift)
       else y = cue.y! * (height - r.height) + shift
     }
-    if (custom) sizes.push([r.width, r.height])
     rows.set([x, y, r.width, r.height, cue.vertical === 'rl' ? -2 : cue.vertical ? 2 : 1], offset)
     offset += 5
   }
@@ -195,34 +199,42 @@ function layout(
       const py = positions[offset++]!
       const x = (px + left - picture.left) / picture.width
       const y = (py + top - picture.top) / picture.height
-      groups[i]!.element.style.translate = `${100 * x}cqw ${100 * y}cqh`
-      if (custom) add(px, py, px + sizes[i]![0], py + sizes[i]![1])
+      const g = groups[i]!.element
+      g.style.translate = `${100 * x}cqw ${100 * y}cqh`
+      if (custom)
+        for (const el of g.style.overflow === 'hidden' ? [g] : g.children)
+          add(el.getBoundingClientRect())
     }
   }
   if (!custom) return
-  for (const canvas of overlay.querySelectorAll('[data-xvp-image-layer="0"] canvas')) {
-    const r = canvas.getBoundingClientRect()
-    if (r.width > 0 && r.height > 0) add(r.left - left, r.top - top, r.right - left, r.bottom - top)
-  }
+  for (const canvas of overlay.querySelectorAll('[data-xvp-image-layer="0"] canvas'))
+    add(canvas.getBoundingClientRect())
   let [blockL, blockR, blockH] = [Infinity, -Infinity, GAP * (second.length - 1)]
   const items = second.map((element) => {
     const r = element.getBoundingClientRect()
-    const [w, h, l] = [r.width / scaleX, r.height / scaleY, (r.left - left) / scaleX]
+    const [w, h, l] = [r.width / scaleX, r.height / scaleY, (r.left - viewport.left) / scaleX]
     const cur = parseFloat(element.style.translate.split(' ')[1] ?? '') || 0
     blockL = Math.min(blockL, l)
     blockR = Math.max(blockR, l + w)
     blockH += h
     return { element, h, offsetTop: (r.top - viewport.top) / scaleY - cur }
   })
+  const media = mediaMap.get(plane)
+  const h0 = overlay.clientHeight
+  const tr = media?.style.transform ?? ''
+  const m = /translate\([^,]+,\s*([^%]+)%\).*scale\([^,]+,\s*([^)]+)\)/.exec(tr)
+  const cy = h0 / 2 + (m ? (parseFloat(m[1]!) / 100) * (media?.clientHeight ?? 0) : 0)
+  const halfH = (picture.height / scaleY / 2) * (m ? Math.abs(parseFloat(m[2]!)) : 1)
+  const [picTop, picBottom] = [Math.max(0, cy - halfH), Math.min(h0, cy + halfH)]
+  if (picBottom <= picTop) return
   const css = getComputedStyle(overlay)
-  const picTop = (top - viewport.top) / scaleY
-  const localH = height / scaleY
   const pad = (v: string) => parseFloat(v) || 0
-  const minTop = Math.max(0, pad(css.paddingTop) - picTop)
-  const maxTop = Math.min(localH, overlay.clientHeight - pad(css.paddingBottom) - picTop) - blockH
-  let y = placeSecondBlock(secondTop * localH, blockH, blockL, blockR, minTop, maxTop, obstacles)
+  const minTop = Math.max(picTop, pad(css.paddingTop))
+  const maxTop = Math.min(picBottom, h0 - pad(css.paddingBottom)) - blockH
+  const target = picTop + secondTop * (picBottom - picTop)
+  let y = placeSecondBlock(target, blockH, blockL, blockR, minTop, maxTop, obstacles)
   for (const { element, h, offsetTop } of items) {
-    element.style.translate = `0 ${y + picTop - offsetTop}px`
+    element.style.translate = `0 ${y - offsetTop}px`
     y += h + GAP
   }
 }
@@ -374,6 +386,7 @@ export function renderCues(
 
 /** Use intrinsic dimensions, independent of the player's CSS pixel size. */
 export function fitCues(plane: HTMLElement, picture: HTMLVideoElement | HTMLCanvasElement) {
+  mediaMap.set(plane, picture)
   const width = 'videoWidth' in picture ? picture.videoWidth : picture.width
   const height = 'videoHeight' in picture ? picture.videoHeight : picture.height
   const { objectFit, transform } = picture.style

@@ -693,14 +693,15 @@ export class Captions {
 
   private syncImages(secondary: boolean, place = true) {
     if (secondary || this.secondTop === undefined || !this.layout) return
-    if (!this.bitmaps && !this.disc && !this.imsc) return
-    const key = [...this.overlay.querySelectorAll<HTMLElement>('[data-xvp-image-layer="0"] canvas')]
-      .map((c) => c.style.cssText)
-      .join()
-    if (key !== this.imageKey) {
-      this.imageKey = key
-      if (place) this.layout.place()
-    }
+    let key = (this.video ?? this.files.canvas).style.transform
+    if (this.bitmaps || this.disc || this.imsc)
+      for (const c of this.overlay.querySelectorAll<HTMLElement>(
+        '[data-xvp-image-layer="0"] canvas',
+      ))
+        key += '|' + c.style.cssText
+    if (key === this.imageKey) return
+    this.imageKey = key
+    if (place) this.layout.place()
   }
 
   reset(reason?: DOMException) {
