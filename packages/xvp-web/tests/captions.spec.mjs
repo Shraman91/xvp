@@ -669,6 +669,7 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   const waitRead = (fn) => wait(async () => fn(await read()))
   const near = (a, b, tol = 1.5) => Math.abs(a - b) < tol
   const apart = (a, b) => a.top >= b.bottom - 0.5 || a.bottom <= b.top + 0.5
+  const y = (s, r = s.second) => r.top + s.picTop - s.areaTop
   const topClear = () =>
     page.locator('#top').evaluate((bar) => {
       const top = bar.getBoundingClientRect()
@@ -715,11 +716,10 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   await waitRead((s) => near(s.second.top / s.height, 0.3, 0.01))
   await css(host, { transform: '', transformOrigin: '' })
   const pic = (s) => host.evaluate(({ player }, v) => player.picture.setStyle(v), s)
-  const centered = (s) => near(s.picTop - s.areaTop, (s.areaHeight - s.height) / 2, 1)
   await css(host, { width: '500px', height: '697px' })
   await pic({ rotation: 90 })
   await at(0.1)
-  await waitRead((s) => s.height > 400 && centered(s) && near(s.second.top, 0.1 * s.height, 2))
+  await waitRead((s) => s.height < 400 && near(y(s), (s.areaHeight - 500) / 2 + 50, 2))
   await pic({})
   await css(host, { width: '', height: '' })
   await at()
@@ -737,7 +737,7 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   await pic({ panY: 0.25 })
   await load(vtt('Primary'), vtt('Second text'))
   await at(0)
-  await waitRead((s) => near(s.second.top + s.picTop - s.areaTop, 180, 2))
+  await waitRead((s) => near(y(s), 180, 2))
   await pic({})
   await css(host, { width: '', height: '' })
   await at()
@@ -758,5 +758,14 @@ test('second subtitle position moves while paused, avoids collisions and resets'
   await at(0.08)
   await load(undefined, vtt('Second text'))
   await waitRead((s) => !!s.second && near(s.img.top, imgTop, 0.5) && apart(s.second, s.img))
+  await load(undefined, null)
+  await at()
+  await css(host, { width: '640px', height: '360px' })
+  await waitRead((s) => near(s.height, 360, 1))
+  const rotImg = (await read()).img.top
+  await pic({ rotation: 90 })
+  await waitRead((s) => near(y(s, s.img), rotImg, 0.5))
+  await pic({})
+  await css(host, { width: '', height: '' })
   await style({})
 })

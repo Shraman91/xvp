@@ -222,9 +222,11 @@ function layout(
   const media = mediaMap.get(plane)
   const h0 = overlay.clientHeight
   const tr = media?.style.transform ?? ''
+  const sideways = /rotate\((?:90|270)deg\)/.test(tr)
   const m = /translate\([^,]+,\s*([^%]+)%\).*scale\([^,]+,\s*([^)]+)\)/.exec(tr)
   const cy = h0 / 2 + (m ? (parseFloat(m[1]!) / 100) * (media?.clientHeight ?? 0) : 0)
-  const halfH = (picture.height / scaleY / 2) * (m ? Math.abs(parseFloat(m[2]!)) : 1)
+  const baseH = sideways ? picture.width / scaleX : picture.height / scaleY
+  const halfH = (baseH / 2) * (m ? Math.abs(parseFloat(m[2]!)) : 1)
   const [picTop, picBottom] = [Math.max(0, cy - halfH), Math.min(h0, cy + halfH)]
   if (picBottom <= picTop) return
   const css = getComputedStyle(overlay)
@@ -389,21 +391,14 @@ export function fitCues(plane: HTMLElement, picture: HTMLVideoElement | HTMLCanv
   mediaMap.set(plane, picture)
   const width = 'videoWidth' in picture ? picture.videoWidth : picture.width
   const height = 'videoHeight' in picture ? picture.videoHeight : picture.height
-  const { objectFit, transform } = picture.style
-  const sideways = /rotate\((?:90|270)deg\)/.test(transform)
+  const { objectFit } = picture.style
   const ratio = width / height
   const mode = objectFit === 'cover' ? 'max' : 'min'
   const fill = !Number.isFinite(ratio) || ratio <= 0 || objectFit === 'fill'
   // An aspect override sizes the picture element itself in container units.
-  const key =
-    (fill ? picture.style.width + '/' + picture.style.height : mode + ratio) + (sideways ? 's' : '')
+  const key = fill ? picture.style.width + '/' + picture.style.height : mode + ratio
   if (plane.dataset.fit === key) return
   plane.dataset.fit = key
-  const [w, h] = fill
-    ? picture.style.width.includes('cq')
-      ? [picture.style.width, picture.style.height]
-      : ['100cqw', '100cqh']
-    : [`${mode}(100cqw, 100cqh * ${ratio})`, `${mode}(100cqh, 100cqw / ${ratio})`]
-  plane.style.width = sideways ? h : w
-  plane.style.height = sideways ? w : h
+  plane.style.width = fill ? picture.style.width || '100%' : `${mode}(100cqw, 100cqh * ${ratio})`
+  plane.style.height = fill ? picture.style.height || '100%' : `${mode}(100cqh, 100cqw / ${ratio})`
 }
